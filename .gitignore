@@ -1,0 +1,14 @@
+# Configuración local
+.env
+
+# Entorno virtual
+venv/
+.venv/
+
+# Caché de Python
+__pycache__/
+*.pyc
+
+# Documentación/specs operativas de Claude Code
+CLAUDE.md
+docs/

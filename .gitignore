@@ -11,6 +11,7 @@ __pycache__/
 
 # Documentación/specs operativas de Claude Code
 CLAUDE.md
+.claude/
 docs/
 
 # Configuraciones del IDE

@@ -9,6 +9,13 @@ venv/
 __pycache__/
 *.pyc
 
+# Base de datos local y cachés de herramientas
+orchestrator.db
+orchestrator.db-shm
+orchestrator.db-wal
+.pytest_cache/
+.ruff_cache/
+
 # Documentación/specs operativas de Claude Code
 CLAUDE.md
 .claude/

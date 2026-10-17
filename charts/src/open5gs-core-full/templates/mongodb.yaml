@@ -1,0 +1,125 @@
+{{- /*
+MongoDB propio del testbed (sustituye a la dependencia bitnami/mongodb ~18.0.5).
+Motivos (tarea 2): la imagen oficial mongo:6.0 ya está precargada en el nodo; el chart
+bitnami 18.x no existe en el repo fuente de GitHub (último tag: 17.0.2) y su imagen por
+defecto (docker.io/bitnami/mongodb) dejó de publicarse con versión fija tras el cambio de
+catálogo de Bitnami. Solo PCF y UDR usan la base (ogs_dbi_init en src/pcf y src/udr).
+
+Diseño: Deployment de 1 réplica + PVC gestionado por Helm (no StatefulSet):
+  - strategy Recreate: nunca dos mongod sobre el mismo volumen RWO.
+  - el PVC lo crea y lo borra Helm (helm uninstall lo elimina); con un StatefulSet el PVC de
+    volumeClaimTemplates sobreviviría al uninstall y una reinstalación en el mismo namespace
+    heredaría suscriptores viejos.
+  - persistence.enabled=false -> emptyDir (sin dependencia del provisionador local-path).
+*/ -}}
+{{- if .Values.mongodb.enabled }}
+{{- $name := include "o5gs.mongodb.fullname" . }}
+{{- $ctx := dict "component" "mongodb" "context" $ }}
+{{- if .Values.mongodb.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+spec:
+  accessModes: ["ReadWriteOnce"]
+  {{- with .Values.mongodb.persistence.storageClass }}
+  storageClassName: {{ if eq . "-" }}""{{ else }}{{ . | quote }}{{ end }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.mongodb.persistence.size | quote }}
+---
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector: {{- include "o5gs.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - name: mongodb
+      port: {{ .Values.mongodb.port }}
+      targetPort: mongodb
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {{- include "o5gs.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "o5gs.labels" $ctx | nindent 8 }}
+    spec:
+      # La imagen oficial corre mongod como uid/gid 999 (usuario "mongodb").
+      # fsGroup hace que el volumen (PVC o emptyDir) sea escribible por ese uid.
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        runAsNonRoot: true
+        fsGroup: 999
+      containers:
+        - name: mongodb
+          image: {{ printf "%s/%s:%s" .Values.mongodb.image.registry .Values.mongodb.image.repository (toString .Values.mongodb.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.mongodb.image.pullPolicy }}
+          # El docker-entrypoint antepone "mongod" si el primer argumento empieza por "--".
+          args:
+            - "--bind_ip_all"
+            # Sin esto WiredTiger reserva ~50% de (RAM del nodo - 1 GiB) y choca con el limit.
+            - "--wiredTigerCacheSizeGB"
+            - {{ .Values.mongodb.wiredTigerCacheSizeGB | quote }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: mongodb
+              containerPort: {{ .Values.mongodb.port }}
+          # Probes SOLO por TCP. mongod abre el puerto 27017 cuando termina de inicializar
+          # WiredTiger y la recuperación de arranque ("Waiting for connections"), así que TCP
+          # es un indicador fiel de "listo". NO usar mongosh en probes: es Node.js y cuesta
+          # ~14 s de CPU arrancar; con el limit del contenedor tardó 1m42s (> timeout 10 s),
+          # el pod nunca quedó Ready y el Service se quedó sin endpoints (gate F1a, intento 1).
+          # La comprobación funcional (ping + escritura + lectura) la hace el Job de suscriptores.
+          startupProbe:
+            tcpSocket:
+              port: mongodb
+            periodSeconds: 2
+            failureThreshold: 90       # hasta 180 s (primer arranque sobre un PVC nuevo)
+          livenessProbe:
+            tcpSocket:
+              port: mongodb
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            tcpSocket:
+              port: mongodb
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources: {{- toYaml .Values.mongodb.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data/db
+      volumes:
+        - name: data
+          {{- if .Values.mongodb.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+{{- end }}

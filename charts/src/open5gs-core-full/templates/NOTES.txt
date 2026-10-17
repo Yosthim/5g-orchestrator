@@ -1,0 +1,22 @@
+open5gs-core-full {{ .Chart.Version }} (Open5GS {{ .Chart.AppVersion }}) — release "{{ .Release.Name }}" en el namespace "{{ .Release.Namespace }}".
+{{- $g := .Values.global }}
+{{- $e := $g.exposure }}
+
+Datos de conexión para el gNB / UE:
+  PLMN ........ {{ $g.plmn.mcc }}-{{ $g.plmn.mnc }}   TAC {{ $g.tac }}   DNN {{ $g.dnn }}
+  Slices ...... {{ range $g.slices }}sst={{ .sst }}{{ with .sd }}/sd={{ . }}{{ end }}  {{ end }}
+{{- if eq $e.mode "hostport" }}
+  NGAP (N2) ... {{ $e.address }}:{{ $e.ngapNodePort }}/SCTP   (NodePort del Service {{ .Release.Name }}-amf-ngap)
+  GTP-U (N3) .. {{ $e.address }}:2152/UDP     (hostPort del pod UPF; F-TEID anunciado = {{ $e.address }})
+{{- else }}
+  NGAP (N2) ... {{ $e.address }}:38412/SCTP   (LoadBalancer {{ .Release.Name }}-amf-ngap)
+  GTP-U (N3) .. {{ $e.address }}:2152/UDP     (LoadBalancer {{ .Release.Name }}-upf-gtpu)
+{{- end }}
+  Pool de UEs . {{ $g.ueSubnet }}
+  Suscriptores  {{ len .Values.subscribers }} ({{ range .Values.subscribers }}{{ .imsi }} {{ end }})
+
+Comprobaciones:
+  kubectl get pods -n {{ .Release.Namespace }}
+  kubectl logs -n {{ .Release.Namespace }} job/{{ .Release.Name }}-subscribers -c provision
+  kubectl logs -n {{ .Release.Namespace }} job/{{ .Release.Name }}-core-ready
+  kubectl logs -n {{ .Release.Namespace }} deploy/{{ .Release.Name }}-smf | grep "PFCP associated"

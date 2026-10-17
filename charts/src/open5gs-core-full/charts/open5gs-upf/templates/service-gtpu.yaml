@@ -1,0 +1,72 @@
+{{- /*
+  [fork open5gs-core-full] Exposición según el contrato (global.exposure):
+    hostport     -> sin cambios (ClusterIP interno; el UPF usa hostPort 2152)
+    dedicated-ip -> LoadBalancer (MetalLB) en exposure.address, IP compartida AMF/UPF por namespace,
+                    externalTrafficPolicy Local (preserva la IP origen del gNB, requisito NP-4).
+    sin contrato -> valores locales (comportamiento upstream).
+*/ -}}
+{{- $exposure := include "o5gs.contract.exposure" . | fromYaml }}
+{{- $svc := deepCopy .Values.services.gtpu }}
+{{- if and (eq $exposure.mode "hostport") (eq "gtpu" "ngap") }}
+{{- $_ := set $svc "type" "NodePort" }}
+{{- $_ := set $svc "nodePorts" (dict "gtpu" $exposure.ngapNodePort) }}
+{{- $_ := set $svc "externalTrafficPolicy" "Local" }}
+{{- else if eq $exposure.mode "dedicated-ip" }}
+{{- $_ := set $svc "type" "LoadBalancer" }}
+{{- $_ := set $svc "loadBalancerIP" $exposure.address }}
+{{- $_ := set $svc "externalTrafficPolicy" "Local" }}
+{{- $_ := set $svc "annotations" (merge (dict "metallb.io/allow-shared-ip" .Release.Namespace "metallb.io/loadBalancerIPs" $exposure.address) ($svc.annotations | default dict)) }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "common.names.fullname" . }}-gtpu
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "common.labels.standard" . | nindent 4 }}
+    {{- if .Values.commonLabels }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.commonLabels "context" $ ) | nindent 4 }}
+    {{- end }}
+  {{- if or $svc.annotations .Values.commonAnnotations }}
+  annotations:
+    {{- if $svc.annotations }}
+    {{- include "common.tplvalues.render" (dict "value" $svc.annotations "context" $) | nindent 4 }}
+    {{- end }}
+    {{- if .Values.commonAnnotations }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.commonAnnotations "context" $ ) | nindent 4 }}
+    {{- end }}
+  {{- end }}
+spec:
+  type: {{ $svc.type }}
+  {{- if $svc.sessionAffinity }}
+  sessionAffinity: {{ $svc.sessionAffinity }}
+  {{- end }}
+  {{- if $svc.sessionAffinityConfig }}
+  sessionAffinityConfig: {{- include "common.tplvalues.render" (dict "value" $svc.sessionAffinityConfig "context" $) | nindent 4 }}
+  {{- end }}
+  {{- if and $svc.clusterIP (eq $svc.type "ClusterIP") }}
+  clusterIP: {{ $svc.clusterIP }}
+  {{- end }}
+  {{- if (and (eq $svc.type "LoadBalancer") (not (empty $svc.loadBalancerIP))) }}
+  loadBalancerIP: {{ $svc.loadBalancerIP }}
+  {{- end }}
+  {{- if and (eq $svc.type "LoadBalancer") $svc.loadBalancerSourceRanges }}
+  loadBalancerSourceRanges: {{- toYaml $svc.loadBalancerSourceRanges | nindent 4 }}
+  {{- end }}
+  {{- if or (eq $svc.type "LoadBalancer") (eq $svc.type "NodePort") }}
+  externalTrafficPolicy: {{ $svc.externalTrafficPolicy | quote }}
+  {{- end }}
+  ports:
+    - name: gtpu
+      port: {{ $svc.ports.gtpu }}
+      protocol: UDP
+      targetPort: gtpu
+      {{- if and (or (eq $svc.type "NodePort") (eq $svc.type "LoadBalancer")) (not (empty $svc.nodePorts.gtpu)) }}
+      nodePort: {{ $svc.nodePorts.gtpu }}
+      {{- else if eq $svc.type "ClusterIP" }}
+      nodePort: null
+      {{- end }}
+    {{- if $svc.extraPorts }}
+    {{- include "common.tplvalues.render" (dict "value" $svc.extraPorts "context" $) | nindent 4 }}
+    {{- end }}
+  publishNotReadyAddresses: true
+  selector: {{- include "common.labels.matchLabels" . | nindent 4 }}

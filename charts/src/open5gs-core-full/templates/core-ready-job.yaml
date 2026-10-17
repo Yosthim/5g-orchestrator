@@ -1,0 +1,78 @@
+{{- /*
+  Verificación de "core listo" a nivel de SERVICIO (no de proceso).
+
+  Las probes de cada NF (tcpSocket 7777) dicen "el proceso escucha en SBI", pero no que la
+  NF se haya registrado en el NRF: hasta entonces el core no puede atender un registro de
+  UE. Este hook post-install consulta al NRF (Nnrf_NFManagement, NFListRetrieval con
+  ?nf-type=X; el NRF de Open5GS solo lista instancias con registro completado) hasta que
+  CADA NF habilitada que se registra en el NRF aparezca al menos una vez.
+
+  - Helm espera a que el Job termine: si vence activeDeadlineSeconds, el install falla y el
+    motor marca ERROR con un mensaje que dice qué NF no se registró.
+  - Corre después del Job de suscriptores (hook-weight 10 > 0). Con --wait, los hooks
+    post-install corren cuando todos los pods del release ya están Ready.
+  - El UPF no aparece: en Open5GS no usa SBI ni se registra en el NRF; su estado se ve en
+    la asociación PFCP con el SMF (logs del SMF), que se verifica en el gate.
+  - No es una espera "para arrancar" (eso sí sería un hack): las NFs ya reintentan solas el
+    registro en el NRF; esto solo CONFIRMA el resultado y lo convierte en éxito/fallo del release.
+*/ -}}
+{{- if .Values.coreReadyJob.enabled }}
+{{- $name := printf "%s-core-ready" .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- $ctx := dict "component" "core-ready" "context" $ }}
+{{- $j := .Values.coreReadyJob }}
+{{- /* NFs que se registran en el NRF (el NRF no se lista a sí mismo; el UPF no usa SBI) */ -}}
+{{- $types := list }}
+{{- range $key, $type := dict "amf" "AMF" "smf" "SMF" "ausf" "AUSF" "udm" "UDM" "udr" "UDR" "pcf" "PCF" "nssf" "NSSF" "bsf" "BSF" "scp" "SCP" }}
+{{- if (index $.Values $key).enabled }}{{ $types = append $types $type }}{{ end }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "10"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: 1
+  activeDeadlineSeconds: {{ $j.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels: {{- include "o5gs.labels" $ctx | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsUser: 999
+        runAsGroup: 999
+        runAsNonRoot: true
+      containers:
+        - name: check
+          image: {{ printf "%s/%s:%s" $j.image.registry $j.image.repository $j.image.tag | quote }}
+          imagePullPolicy: {{ $j.image.pullPolicy }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -uo pipefail
+              NRF="http://{{ .Release.Name }}-nrf-sbi:7777"
+              TYPES="{{ join " " $types }}"
+              echo "[core-ready] esperando registro en el NRF de: $TYPES"
+              for t in $TYPES; do
+                n=0
+                until [ "$n" -ge 1 ]; do
+                  n=$(curl -s --http2-prior-knowledge --max-time 3 \
+                        "$NRF/nnrf-nfm/v1/nf-instances?nf-type=$t" \
+                      | grep -oE 'nf-instances/[0-9a-f-]{36}' | sort -u | wc -l)
+                  [ "$n" -ge 1 ] || { echo "[core-ready] $t aún no registrada"; sleep 3; }
+                done
+                echo "[core-ready] $t registrada ($n instancia/s)"
+              done
+              echo "[core-ready] OK: plano de control completo registrado en el NRF"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          resources: {{- toYaml $j.resources | nindent 12 }}
+{{- end }}

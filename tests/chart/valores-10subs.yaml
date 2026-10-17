@@ -1,0 +1,24 @@
+# Experimento de escala (optimización): 10 suscriptores = maxItems del contrato (API).
+# Igual que valores-prueba.yaml, pero con 10 UEs alternando slice con SD (pares) y sin SD (impares).
+#   VALUES=tests/valores-10subs.yaml bash tests/gate-install.sh
+#   VALUES=tests/valores-10subs.yaml EXTRA_ARGS="--set subscribersJob.method=dbctl --set subscribersJob.activeDeadlineSeconds=3600" TIMEOUT=60m bash tests/gate-install.sh
+global:
+  plmn: {mcc: "999", mnc: "70"}
+  tac: 1
+  slices:
+    - {sst: 1, sd: "000001"}
+    - {sst: 1}
+  dnn: "internet"
+  ueSubnet: "10.45.0.0/16"
+  exposure: {mode: "hostport", address: "10.0.2.15", ngapNodePort: 30412}
+subscribers:
+  - {imsi: "999700000000001", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}
+  - {imsi: "999700000000002", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA", slice: {sst: 1}}
+  - {imsi: "999700000000003", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}
+  - {imsi: "999700000000004", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA", slice: {sst: 1}}
+  - {imsi: "999700000000005", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}
+  - {imsi: "999700000000006", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA", slice: {sst: 1}}
+  - {imsi: "999700000000007", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}
+  - {imsi: "999700000000008", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA", slice: {sst: 1}}
+  - {imsi: "999700000000009", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}
+  - {imsi: "999700000000010", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA", slice: {sst: 1}}

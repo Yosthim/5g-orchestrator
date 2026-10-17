@@ -1,0 +1,35 @@
+apiVersion: v2
+name: open5gs-core-full
+description: >-
+  Core 5G SA (Open5GS 2.7.5) para testbeds efímeros del motor de orquestación.
+  Fork de Gradiant/5g-charts (charts/open5gs) adaptado al contrato de plantilla (doc maestro 4.2).
+type: application
+version: 1.0.0
+appVersion: "2.7.5"
+home: https://github.com/gradiant/5g-charts
+keywords: [5g, open5gs, testbed]
+annotations:
+  # trazabilidad del fork (reproducibilidad)
+  upstream.repo: https://github.com/Gradiant/5g-charts
+  upstream.commit: 3f998fb7c5221589957593cf7b046eabb8aecb55
+  upstream.chart: open5gs-2.3.8
+  vendored.common: bitnami/charts@f163ae82b57eaa2720237300a5911b9c9f496a01 (common 2.31.10, Apache-2.0)
+# Todas las dependencias están VENDORIZADAS en charts/ (sin 'repository'): el chart se
+# construye y empaqueta sin acceso a ningún repositorio externo. No ejecutar
+# 'helm dependency update' (no hay nada que descargar).
+dependencies:
+  - {name: common, version: 2.31.10, tags: [bitnami-common]}
+  # librería propia: traducción contrato -> config Open5GS (la usan los subcharts de NFs;
+  # en Helm los templates con nombre son globales a todo el árbol del chart)
+  - {name: o5gs-contract, version: 1.0.0}
+  - {name: open5gs-nrf,  version: 2.3.4, alias: nrf,  condition: nrf.enabled}
+  - {name: open5gs-scp,  version: 2.3.4, alias: scp,  condition: scp.enabled}
+  - {name: open5gs-amf,  version: 2.3.4, alias: amf,  condition: amf.enabled}
+  - {name: open5gs-ausf, version: 2.3.4, alias: ausf, condition: ausf.enabled}
+  - {name: open5gs-udm,  version: 2.3.4, alias: udm,  condition: udm.enabled}
+  - {name: open5gs-udr,  version: 2.3.4, alias: udr,  condition: udr.enabled}
+  - {name: open5gs-pcf,  version: 2.3.4, alias: pcf,  condition: pcf.enabled}
+  - {name: open5gs-nssf, version: 2.3.4, alias: nssf, condition: nssf.enabled}
+  - {name: open5gs-bsf,  version: 2.3.4, alias: bsf,  condition: bsf.enabled}
+  - {name: open5gs-smf,  version: 2.3.4, alias: smf,  condition: smf.enabled}
+  - {name: open5gs-upf,  version: 2.3.5, alias: upf,  condition: upf.enabled}

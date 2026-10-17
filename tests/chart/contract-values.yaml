@@ -1,0 +1,19 @@
+# Values de VERIFICACIÓN del contrato (tests/verify_contract.py).
+# Usa valores distintos de los defaults del chart a propósito: si una clave no se
+# propagara, la NF mostraría el default y la prueba fallaría.
+global:
+  plmn: {mcc: "716", mnc: "01"}
+  tac: 7
+  slices:
+    - {sst: 1, sd: "000001"}
+    - {sst: 1}              # sin SD (camino add_ue_with_apn)
+    - {sst: 2}
+  dnn: "testnet"
+  ueSubnet: "10.60.0.0/16"
+  exposure:
+    mode: "hostport"
+    address: "10.0.2.15"
+    ngapNodePort: 30412
+subscribers:
+  - {imsi: "716010000000001", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}
+  - {imsi: "716010000000002", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "e8ed289deba952e4283b54e88e6183ca", slice: {sst: 1}, dnn: "testnet"}

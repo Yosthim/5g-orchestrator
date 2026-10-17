@@ -1,0 +1,182 @@
+{{- /*
+  Aprovisionamiento de suscriptores (doc maestro 4.2 / 4.2.1 paso 5).
+
+  Flujo: Secret (recurso normal del release) -> Job (hook post-install/post-upgrade).
+  subscribersJob.method:
+    batch (defecto) -> UNA sesión mongosh con files/provision.js: deleteMany+insertOne por
+                       suscriptor con el MISMO documento que open5gs-dbctl 0.10.3
+                       (tests/dbctl_equivalence.js lo verifica campo a campo).
+    dbctl           -> open5gs-dbctl remove + add_ue_with_slice / add_ue_with_apn por suscriptor.
+  Motivo del defecto "batch" (gate F1a, intento 1): cada mongosh cuesta ~14 s de CPU; dbctl
+  lanza 2N+1 procesos (2 subs ~6 min, 10 subs ~25 min con el limit del Job). batch = 1 proceso.
+  Ambos verifican al final que cada IMSI exista exactamente una vez.
+
+  Decisiones:
+  - remove+add: add_ue_with_* hace insertOne; sin el remove, un reintento del Job (backoff)
+    o un helm upgrade duplicaría el suscriptor.
+  - sin SD -> add_ue_with_apn: add_ue_with_slice guardaría "sd": "", que Open5GS interpreta
+    como SD=0x000000 (ogs_uint64_from_string: strlen 0 -> 0), no como "sin SD" (0xFFFFFF).
+  - K/OPc viajan en un Secret montado como archivo, no en args/env del Pod: no aparecen en
+    `kubectl get job -o yaml` ni en `kubectl describe pod`.
+  - Los campos se interpolan dentro de un `mongosh --eval` (así funciona dbctl): es seguro
+    porque values.schema.json restringe imsi a dígitos y k/opc/sd a hexadecimal, y dnn a
+    [A-Za-z0-9.-] (sin comillas ni metacaracteres de shell/JS).
+  - Helm espera a que el Job termine: si falla, el install falla (el motor -> ERROR).
+    Con --wait, los hooks post-install corren cuando todo el release ya está Ready.
+  - delete-policy before-hook-creation: el Job queda "Completed" (evidencia y logs) y solo
+    se reemplaza en el siguiente upgrade. Los hooks NO los borra helm uninstall; los elimina
+    el borrado del namespace que hace el motor.
+*/ -}}
+{{- if .Values.subscribers }}
+{{- $g := .Values.global }}
+{{- $name := printf "%s-subscribers" .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- $ctx := dict "component" "subscribers" "context" $ }}
+{{- $j := .Values.subscribersJob }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+type: Opaque
+stringData:
+  # una línea por suscriptor: imsi k opc dnn sst sd   (sd "-" = sin SD)
+  subscribers.txt: |
+    {{- range .Values.subscribers }}
+    {{- $slice := .slice | default (first $g.slices) }}
+    {{ .imsi }} {{ upper .k }} {{ upper .opc }} {{ .dnn | default $g.dnn }} {{ int $slice.sst }} {{ $slice.sd | default "-" | lower }}
+    {{- end }}
+  # mismo contenido en JSON para method=batch (sd null = sin SD)
+  {{- $list := list }}
+  {{- range .Values.subscribers }}
+  {{- $slice := .slice | default (first $g.slices) }}
+  {{- $list = append $list (dict "imsi" .imsi "k" (upper .k) "opc" (upper .opc) "dnn" (.dnn | default $g.dnn) "sst" (int $slice.sst) "sd" (ternary (lower (toString $slice.sd)) nil (not (empty $slice.sd)))) }}
+  {{- end }}
+  subscribers.json: {{ toJson $list | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-script
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+data:
+  provision.js: |
+{{ .Files.Get "files/provision.js" | indent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{- include "o5gs.labels" $ctx | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation
+spec:
+  backoffLimit: {{ $j.backoffLimit }}
+  activeDeadlineSeconds: {{ $j.activeDeadlineSeconds }}
+  template:
+    metadata:
+      labels: {{- include "o5gs.labels" $ctx | nindent 8 }}
+    spec:
+      restartPolicy: Never      # cada reintento es un Pod nuevo: queda el log de cada intento
+      securityContext:
+        # La imagen declara USER open5gs (nombre, no uid): runAsNonRoot no puede verificarlo.
+        # 999 = usuario "mongodb" de la imagen base mongo, existente y sin privilegios.
+        runAsUser: 999
+        runAsGroup: 999
+        runAsNonRoot: true
+        fsGroup: 999            # el Secret montado (0440) queda legible por el grupo 999
+      initContainers:
+        # Espera activa a MongoDB (requisito 4.2.1 paso 5). Acotada por activeDeadlineSeconds.
+        - name: wait-mongodb
+          image: {{ printf "%s/%s:%s" $j.image.registry $j.image.repository $j.image.tag | quote }}
+          imagePullPolicy: {{ $j.image.pullPolicy }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              # TCP con bash (sin mongosh: arrancarlo cuesta ~14 s de CPU por intento)
+              until (exec 3<>/dev/tcp/{{ include "o5gs.mongodb.fullname" . }}/{{ .Values.mongodb.port }}) 2>/dev/null; do
+                echo "[wait-mongodb] {{ include "o5gs.mongodb.fullname" . }}:{{ .Values.mongodb.port }} no responde; reintento en 2 s"; sleep 2
+              done
+              echo "[wait-mongodb] MongoDB acepta conexiones"
+          {{- include "o5gs.subscribers.containerCommon" . | nindent 10 }}
+      containers:
+        - name: provision
+          image: {{ printf "%s/%s:%s" $j.image.registry $j.image.repository $j.image.tag | quote }}
+          imagePullPolicy: {{ $j.image.pullPolicy }}
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              {{- if eq $j.method "batch" }}
+              set -euo pipefail
+              echo "[subscribers] método batch: 1 sesión mongosh (documento = open5gs-dbctl 0.10.3)"
+              exec mongosh --quiet --norc "$DB_URI" /script/provision.js
+              {{- else }}
+              set -euo pipefail
+              dbctl() { open5gs-dbctl --db_uri="$DB_URI" "$@"; }
+              echo "[subscribers] open5gs-dbctl $(grep -m1 '^version=' "$(command -v open5gs-dbctl)")"
+              imsis=()
+              while read -r imsi k opc dnn sst sd; do
+                [ -n "${imsi:-}" ] || continue
+                echo "[subscribers] $imsi  dnn=$dnn sst=$sst sd=$sd"
+                dbctl remove "$imsi" >/dev/null
+                if [ "$sd" = "-" ]; then
+                  dbctl add_ue_with_apn "$imsi" "$k" "$opc" "$dnn" >/dev/null
+                else
+                  dbctl add_ue_with_slice "$imsi" "$k" "$opc" "$dnn" "$sst" "$sd" >/dev/null
+                fi
+                imsis+=("\"$imsi\"")
+              done < /subscribers/subscribers.txt
+              # Verificación: cada IMSI exactamente una vez (sin imprimir K/OPc).
+              list=$(IFS=,; echo "${imsis[*]}")
+              mongosh --quiet --norc "$DB_URI" --eval "
+                const want = [${list}];
+                let bad = 0;
+                for (const i of want) {
+                  const n = db.subscribers.countDocuments({imsi: i});
+                  const s = db.subscribers.findOne({imsi: i}, {_id: 0, 'slice.sst': 1, 'slice.sd': 1, 'slice.session.name': 1});
+                  print('[subscribers] verificado ' + i + ' x' + n + ' ' + (s ? JSON.stringify(s.slice) : '(ausente)'));
+                  if (n !== 1) bad++;
+                }
+                print('[subscribers] total en la base: ' + db.subscribers.countDocuments({}));
+                quit(bad === 0 ? 0 : 1);"
+              echo "[subscribers] OK: ${#imsis[@]} suscriptor(es) aprovisionado(s)"
+              {{- end }}
+          {{- include "o5gs.subscribers.containerCommon" . | nindent 10 }}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: subscribers
+          secret:
+            secretName: {{ $name }}
+            defaultMode: 0440
+        - name: script
+          configMap:
+            name: {{ $name }}-script
+{{- end }}
+
+{{- define "o5gs.subscribers.containerCommon" -}}
+env:
+  - name: DB_URI
+    value: {{ include "o5gs.mongodb.uri" . | quote }}
+  - name: HOME              # mongosh escribe ~/.mongodb; el FS raíz es de solo lectura
+    value: /tmp
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+resources: {{- toYaml .Values.subscribersJob.resources | nindent 2 }}
+volumeMounts:
+  - name: tmp
+    mountPath: /tmp
+  - name: subscribers
+    mountPath: /subscribers
+    readOnly: true
+  - name: script
+    mountPath: /script
+    readOnly: true
+{{- end -}}

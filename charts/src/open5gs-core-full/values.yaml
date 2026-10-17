@@ -1,0 +1,213 @@
+# open5gs-core-full — values por defecto.
+#
+# =============================================================================
+# CONTRATO DE PLANTILLA (doc maestro 4.2) — claves que inyecta el motor
+# =============================================================================
+# - global.*      -> llega a TODAS las NFs (Helm propaga "global" a los subcharts).
+#                    La traducción a la config de Open5GS vive en charts/o5gs-contract.
+# - subscribers[] -> en la RAÍZ: solo lo consume el Job post-install del umbrella
+#                    (así K/OPc no se propagan a los values de los subcharts).
+# Validación: values.schema.json (tipos/formatos) + templates/validate.yaml (reglas cruzadas).
+global:
+  plmn:
+    mcc: "999"            # string de 3 dígitos (999/70 = PLMN de pruebas)
+    mnc: "70"             # string de 2-3 dígitos ("01" no es lo mismo que 1)
+  tac: 1                  # -> AMF tai
+  slices:                 # -> AMF plmn_support.s_nssai, NSSF nsi (1 por slice)
+    - sst: 1
+      sd: "000001"
+  dnn: "internet"         # -> SMF/UPF session.dnn
+  ueSubnet: "10.45.0.0/16"   # -> SMF/UPF session.subnet; gateway = primera IP (10.45.0.1)
+  exposure:
+    mode: "hostport"      # "hostport" (MVP, 1 testbed/nodo) | "dedicated-ip" (MetalLB, F4)
+    address: ""           # OBLIGATORIO. hostport: IP del nodo; dedicated-ip: IP del pool MetalLB.
+                          # Siempre termina en el gtpu.advertise del UPF (F-TEID).
+    ngapNodePort: 30412   # solo hostport: nodePort SCTP del Service NGAP del AMF
+
+subscribers: []
+#  - imsi: "999700000000001"                    # 15 dígitos, prefijo = mcc+mnc
+#    k:    "465B5CE8B199B49FAA5F0A2EE238A6BC"   # 32 hex
+#    opc:  "E8ED289DEBA952E4283B54E88E6183CA"   # 32 hex
+#    slice: {sst: 1, sd: "000001"}              # opcional; por defecto global.slices[0]
+#    dnn: "internet"                            # opcional; por defecto global.dnn
+
+# Job post-install que carga subscribers[] en el MongoDB del testbed (templates/subscribers-job.yaml).
+subscribersJob:
+  image:
+    registry: docker.io
+    repository: gradiant/open5gs-dbctl
+    tag: "0.10.3"         # precargada; trae open5gs-dbctl 0.10.3 (= Open5GS v2.7.5) + mongosh 2.4.2
+                          # digest del índice OCI en el nodo:
+                          # sha256:332031245fceb7714e295c235faf974dcb7ab5538bcbb51600bd219088602197
+    pullPolicy: IfNotPresent
+  method: batch          # batch (1 sesión mongosh, defecto) | dbctl (open5gs-dbctl por suscriptor)
+  backoffLimit: 3
+  activeDeadlineSeconds: 300   # incluye la espera a MongoDB del initContainer
+  resources:                   # mongosh = Node.js (~100 MiB); 1 proceso a la vez
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: 200m, memory: 384Mi}
+
+# Hook post-install que confirma que todas las NFs se registraron en el NRF
+# (templates/core-ready-job.yaml). Imagen open5gs: trae curl con HTTP/2.
+coreReadyJob:
+  enabled: true
+  image:
+    registry: docker.io
+    repository: gradiant/open5gs
+    tag: "2.7.5"
+    pullPolicy: IfNotPresent
+  activeDeadlineSeconds: 180
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 64Mi}
+
+# Comprobaciones del chart (no forman parte del contrato).
+contractChecks:
+  # El pool de UEs no puede solaparse con las redes del clúster: las rutas de ogstun y
+  # las de Calico/kube-proxy entrarían en conflicto. Defaults de K3s.
+  reservedCidrs:
+    - "10.42.0.0/16"      # cluster-cidr (pods, Calico)
+    - "10.43.0.0/16"      # service-cidr
+
+# =============================================================================
+# MongoDB propio (sustituye bitnami/mongodb). Solo lo usan PCF y UDR.
+# El Service se llama "<release>-mongodb" (nombre que PCF/UDR esperan por defecto).
+# =============================================================================
+mongodb:
+  enabled: true
+  image:
+    registry: docker.io
+    repository: library/mongo
+    tag: "6.0"            # precargada (resuelve a 6.0.28); digest del índice OCI en el nodo:
+                          # sha256:8b6d8f5bbedb25cb73517b65cf99f13aeb75ad5b157a56c479287a840bbad3ac
+    pullPolicy: IfNotPresent
+  port: 27017
+  wiredTigerCacheSizeGB: "0.25"
+  persistence:
+    enabled: true         # PVC en la StorageClass por defecto (local-path); false -> emptyDir
+    storageClass: ""      # "" = StorageClass por defecto; "-" = sin clase
+    size: 1Gi
+  resources:              # cache WiredTiger 256 MiB + mongod + mongosh de la readiness probe
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: 300m, memory: 768Mi}
+
+# =============================================================================
+# NFs del core 5G SA (subcharts vendorizados de Gradiant, alias = nombre de la NF).
+# Mapa de la tarea 1: estas 11 son necesarias para registro + sesión PDU.
+#
+# Robustez (tarea 6):
+# - Probes (sección 7.5): tcpSocket 7777 (SBI) en el plano de control; UPF por exec (ss:
+#   sockets PFCP 8805 + GTP-U 2152). startupProbe da hasta 120 s al arranque y, mientras no
+#   pasa, desactiva liveness/readiness; así ya no hacen falta los initialDelaySeconds
+#   upstream (readiness 30 s = +30 s por install; liveness 600 s = un NF colgado tarda
+#   10 min en detectarse).
+# - Recursos: el testbed completo cabe en el flavor "small" (cpu=2, memory=4Gi) por limits
+#   Y por requests (tabla en docs/template-contract.md). Valores iniciales a confirmar con
+#   `kubectl top pods` en el gate.
+# - Orden de arranque: sin esperas artificiales salvo UDR/PCF -> MongoDB (Open5GS sale con
+#   código 0 si la base no responde al iniciar: ogs_mongoc_init -> OGS_RETRY). NRF/SCP y la
+#   asociación PFCP SMF-UPF ya se reintentan dentro de Open5GS.
+# =============================================================================
+x-probes: &cpProbes        # (clave auxiliar para anclas YAML; ningún template la lee)
+  startupProbe:   {enabled: true, initialDelaySeconds: 0, periodSeconds: 2,  timeoutSeconds: 2, failureThreshold: 60, successThreshold: 1}
+  livenessProbe:  {enabled: true, initialDelaySeconds: 0, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3,  successThreshold: 1}
+  readinessProbe: {enabled: true, initialDelaySeconds: 0, periodSeconds: 5,  timeoutSeconds: 2, failureThreshold: 3,  successThreshold: 1}
+x-res: 
+  light: &resLight   {requests: {cpu: 25m, memory: 64Mi}, limits: {cpu: 100m, memory: 192Mi}}
+  scp:   &resScp     {requests: {cpu: 25m, memory: 64Mi}, limits: {cpu: 150m, memory: 192Mi}}
+  core:  &resCore    {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 200m, memory: 256Mi}}
+  upf:   &resUpf     {requests: {cpu: 50m, memory: 64Mi}, limits: {cpu: 250m, memory: 256Mi}}
+  init:  &resInit    {requests: {cpu: 10m, memory: 16Mi}, limits: {cpu: 100m, memory: 64Mi}}
+
+# initContainer que espera a MongoDB (UDR y PCF). tcp a <release>-mongodb:27017 con el
+# bash de la propia imagen open5gs (ya presente en el nodo). Acotado por el --timeout de helm.
+x-wait-mongodb: &waitMongodb
+  - name: wait-mongodb
+    image: docker.io/gradiant/open5gs:2.7.5
+    imagePullPolicy: IfNotPresent
+    command: ["/bin/bash", "-c"]
+    args:
+      - |
+        until (exec 3<>/dev/tcp/{{ .Release.Name }}-mongodb/27017) 2>/dev/null; do
+          echo "[wait-mongodb] {{ .Release.Name }}-mongodb:27017 no responde; reintento en 2 s"; sleep 2
+        done
+        echo "[wait-mongodb] MongoDB acepta conexiones"
+    securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+    resources: *resInit
+
+nrf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+scp:                      # Modelo C (comunicación indirecta): camino probado upstream
+  enabled: true
+  <<: *cpProbes
+  resources: *resScp
+amf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resCore
+ausf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+udm:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+udr:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+  initContainers: *waitMongodb
+pcf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+  initContainers: *waitMongodb
+nssf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+bsf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resLight
+smf:
+  enabled: true
+  <<: *cpProbes
+  resources: *resCore
+  # El SMF resuelve <release>-upf-pfcp al leer su config y hace ogs_assert si falla
+  # (lib/pfcp/context.c:703-705). Con el Service PFCP headless (ver upf.services.pfcp) el
+  # nombre solo existe cuando el pod UPF tiene IP: se espera esa resolución.
+  initContainers:
+    - name: wait-upf-pfcp
+      image: docker.io/gradiant/open5gs:2.7.5
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/bash", "-c"]
+      args:
+        - |
+          until getent hosts {{ .Release.Name }}-upf-pfcp; do
+            echo "[wait-upf-pfcp] {{ .Release.Name }}-upf-pfcp aún no resuelve; reintento en 2 s"; sleep 2
+          done
+      securityContext: {runAsUser: 999, runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: ["ALL"]}}
+      resources: *resInit
+  config:
+    pcrf:
+      enabled: false      # sin PCRF (4G): evita que el SMF cargue freeDiameter hacia un peer inexistente
+upf:
+  enabled: true
+  startupProbe:   {enabled: true, initialDelaySeconds: 0, periodSeconds: 2,  timeoutSeconds: 3, failureThreshold: 60, successThreshold: 1}
+  livenessProbe:  {enabled: true, initialDelaySeconds: 0, periodSeconds: 10, timeoutSeconds: 3, failureThreshold: 3,  successThreshold: 1}
+  readinessProbe: {enabled: true, initialDelaySeconds: 0, periodSeconds: 5,  timeoutSeconds: 3, failureThreshold: 3,  successThreshold: 1}
+  resources: *resUpf
+  tunCreate:
+    resources: *resInit
+  services:
+    pfcp:
+      # Headless: el SMF llega al UPF por su IP de pod, SIN DNAT. PFCP es bidireccional y
+      # ambos extremos usan el puerto 8805: con ClusterIP, los heartbeats que inicia el UPF
+      # chocan en conntrack con la tupla de respuesta del DNAT, el kernel reescribe el puerto
+      # origen y cada extremo descarta al otro ("Cannot find PFCP-Node ... :13275") -> la
+      # asociación SMF-UPF se cae y se rehace en bucle (gate F1a, intento 1).
+      clusterIP: "None"

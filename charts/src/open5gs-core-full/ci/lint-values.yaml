@@ -1,0 +1,13 @@
+# Values mínimos y válidos del contrato para `helm lint` (convención ci/ de chart-testing).
+#   helm lint <chart> -f <chart>/ci/lint-values.yaml
+# El motor (F1b) hace el lint con values generados por ValuesBuilder; este archivo es la
+# referencia para hacerlo a mano. 192.0.2.10 es una IP de documentación (RFC 5737).
+global:
+  plmn: {mcc: "999", mnc: "70"}
+  tac: 1
+  slices: [{sst: 1, sd: "000001"}]
+  dnn: "internet"
+  ueSubnet: "10.45.0.0/16"
+  exposure: {mode: "hostport", address: "192.0.2.10", ngapNodePort: 30412}
+subscribers:
+  - {imsi: "999700000000001", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}

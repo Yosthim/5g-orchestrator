@@ -1,0 +1,18 @@
+apiVersion: v2
+appVersion: "2.7.5"
+description: >
+  Helm chart to deploy Open5gs SMF service on Kubernetes.
+home: https://github.com/gradiant/5g-charts
+sources:
+  - http://open5gs.org
+icon: https://open5gs.org/assets/img/open5gs-logo.png
+maintainers:
+  - email: cgiraldo@gradiant.org
+    name: cgiraldo
+name: open5gs-smf
+version: 2.3.4
+annotations:
+  artifacthub.io/category: networking
+keywords:
+  - network
+  - ngc

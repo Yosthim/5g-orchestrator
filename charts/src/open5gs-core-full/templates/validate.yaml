@@ -1,0 +1,52 @@
+{{- /*
+  Reglas del contrato que values.schema.json no puede expresar (relaciones entre campos).
+  No genera objetos: si algo falla, helm install/template aborta con un mensaje claro,
+  ANTES de crear recursos (el motor lo verá como error de helm -> estado ERROR).
+*/ -}}
+{{- $g := .Values.global -}}
+{{- $e := $g.exposure -}}
+
+{{- /* 1. exposure.address es obligatoria: termina en el F-TEID del UPF (gtpu.advertise). */ -}}
+{{- if not $e.address -}}
+{{- fail "global.exposure.address es obligatoria: hostport = IP del nodo, dedicated-ip = IP del pool MetalLB (termina en gtpu.advertise del UPF)" -}}
+{{- end -}}
+{{- if and (eq $e.mode "hostport") (not $e.ngapNodePort) -}}
+{{- fail "global.exposure.ngapNodePort es obligatorio en modo hostport" -}}
+{{- end -}}
+
+{{- /* 2. ueSubnet: CIDR de red válido (o5gs.contract.cidr falla si no) y sin solaparse con el clúster. */ -}}
+{{- $ue := include "o5gs.contract.cidr" $g.ueSubnet | fromYaml -}}
+{{- range .Values.contractChecks.reservedCidrs -}}
+{{- $r := include "o5gs.contract.cidr" . | fromYaml -}}
+{{- if and (le (int64 $ue.first) (int64 $r.last)) (le (int64 $r.first) (int64 $ue.last)) -}}
+{{- fail (printf "global.ueSubnet %s se solapa con la red reservada del clúster %s" $g.ueSubnet .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- /* 3. Suscriptores coherentes con el PLMN, los slices y el DNN del testbed. */ -}}
+{{- $prefix := printf "%s%s" $g.plmn.mcc $g.plmn.mnc -}}
+{{- $seen := dict -}}
+{{- range $i, $s := .Values.subscribers -}}
+{{- if not (hasPrefix $prefix $s.imsi) -}}
+{{- fail (printf "subscribers[%d].imsi %s no empieza por mcc+mnc (%s)" $i $s.imsi $prefix) -}}
+{{- end -}}
+{{- if hasKey $seen $s.imsi -}}
+{{- fail (printf "subscribers[%d].imsi %s está duplicado" $i $s.imsi) -}}
+{{- end -}}
+{{- $_ := set $seen $s.imsi true -}}
+{{- with $s.slice -}}
+{{- $want := printf "%d/%s" (int .sst) (lower (.sd | default "")) -}}
+{{- $ok := false -}}
+{{- range $g.slices -}}{{- if eq $want (printf "%d/%s" (int .sst) (lower (.sd | default ""))) -}}{{- $ok = true -}}{{- end -}}{{- end -}}
+{{- if not $ok -}}
+{{- fail (printf "subscribers[%d].slice %s no está en global.slices" $i $want) -}}
+{{- end -}}
+{{- end -}}
+{{- $sl := $s.slice | default (first $g.slices) -}}
+{{- if and (not $sl.sd) (ne (int $sl.sst) 1) -}}
+{{- fail (printf "subscribers[%d]: slice sst=%d sin sd no soportado por open5gs-dbctl 0.10.3 (solo sst=1 sin sd); añade sd" $i (int $sl.sst)) -}}
+{{- end -}}
+{{- if and $s.dnn (ne $s.dnn $g.dnn) -}}
+{{- fail (printf "subscribers[%d].dnn %q distinto de global.dnn %q: el SMF solo tiene pool para global.dnn" $i $s.dnn $g.dnn) -}}
+{{- end -}}
+{{- end -}}

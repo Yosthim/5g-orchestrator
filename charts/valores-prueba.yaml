@@ -1,0 +1,28 @@
+# valores-prueba.yaml — testbed de ejemplo para el gate manual de F1a.
+#   helm install tb1 open5gs-core-full-1.0.0.tgz -n tb-prueba -f valores-prueba.yaml --wait --timeout 10m
+#
+# PLMN 999/70: PLMN de pruebas (no corresponde a ningún operador real) y el que usan por
+# defecto los configs de UERANSIM para Open5GS -> menos cambios en gNB/UE.
+# K/OPc: claves de prueba públicas de los ejemplos de Open5GS/UERANSIM. NUNCA usar en producción.
+global:
+  plmn: {mcc: "999", mnc: "70"}
+  tac: 1
+  slices:
+    - {sst: 1, sd: "000001"}   # slice con SD   -> UE 1 (open5gs-dbctl add_ue_with_slice)
+    - {sst: 1}                 # slice sin SD   -> UE 2 (open5gs-dbctl add_ue_with_apn)
+  dnn: "internet"
+  ueSubnet: "10.45.0.0/16"     # gateway 10.45.0.1 en ogstun (UPF)
+  exposure:
+    mode: "hostport"
+    address: "10.0.2.15"       # NODE_IP de k3s-testbed-host (INTERNAL-IP, enp0s3)
+    ngapNodePort: 30412
+
+subscribers:
+  - imsi: "999700000000001"
+    k:    "465B5CE8B199B49FAA5F0A2EE238A6BC"
+    opc:  "E8ED289DEBA952E4283B54E88E6183CA"
+    # sin 'slice': usa global.slices[0] = {sst: 1, sd: 000001}
+  - imsi: "999700000000002"
+    k:    "465B5CE8B199B49FAA5F0A2EE238A6BC"
+    opc:  "E8ED289DEBA952E4283B54E88E6183CA"
+    slice: {sst: 1}

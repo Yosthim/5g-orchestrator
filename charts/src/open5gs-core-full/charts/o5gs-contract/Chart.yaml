@@ -1,0 +1,8 @@
+apiVersion: v2
+name: o5gs-contract
+description: >-
+  Librería del fork open5gs-core-full. Traduce el contrato de plantilla del motor
+  (global.plmn/tac/slices/dnn/ueSubnet/exposure) a las listas de configuración de Open5GS
+  que consumen los subcharts de NFs. Única fuente de verdad de esa traducción.
+type: library
+version: 1.0.0

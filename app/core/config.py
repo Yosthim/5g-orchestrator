@@ -5,15 +5,31 @@ debe leer variables de entorno por su cuenta.
 """
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Parámetros de arranque del motor (Fase 0)."""
+    """Parámetros de arranque del motor."""
 
     DATABASE_URL: str = "sqlite:///./orchestrator.db"
     KUBECONFIG_PATH: str = "/etc/rancher/k3s/k3s.yaml"
+
+    # --- Fase 1 ---
+    JWT_SECRET: str
+    JWT_EXPIRES_SECONDS: int = 3600
+    NODE_IP: str  # IP del nodo K3s (exposición hostport)
+    NGAP_NODEPORT: int = 30412
+    CHARTS_DIR: str = "./charts"
+    HELM_BIN: str = "helm"
+    HELM_TIMEOUT: int = 600  # segundos; el subprocess usa HELM_TIMEOUT + 60
+    EXPOSURE_MODE: Literal["hostport", "dedicated-ip"] = "hostport"
+    HELM_RELEASE: str = "core"
+    POD_CIDR: str = "10.42.0.0/16"
+    SERVICE_CIDR: str = "10.43.0.0/16"
+    SEED_EMAIL: str = "estudiante@example.com"
+    SEED_PASSWORD: str | None = None
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

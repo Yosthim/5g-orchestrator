@@ -7,8 +7,12 @@ dependencies = [
     "fastapi>=0.141.1",
     "httpx>=0.28.1",
     "kubernetes>=36.0.3",
+    "pwdlib[argon2]>=0.3.1",
     "pydantic-settings>=2.15.0",
+    "pyjwt>=2.15.1",
     "pytest>=9.1.1",
+    "python-multipart>=0.0.32",
+    "pyyaml>=6.0.3",
     "ruff>=0.16.6",
     "sqlalchemy>=2",
     "uvicorn>=0.52.4",
@@ -21,9 +25,11 @@ package = false
 testpaths = ["tests"]
 markers = ["integration: requiere clúster real (excluido por defecto)"]
 addopts = "-m \"not integration\""
+norecursedirs = ["tests/chart"]
 
 [tool.ruff]
 line-length = 100
+extend-exclude = ["tests/chart"]
 target-version = "py311"
 
 [tool.ruff.lint]

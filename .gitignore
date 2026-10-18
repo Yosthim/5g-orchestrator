@@ -23,3 +23,7 @@ docs/
 
 # Configuraciones del IDE
 .idea/
+# Fase 1
+*.db
+*.kubeconfig
+config-k3s

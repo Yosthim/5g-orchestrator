@@ -3,6 +3,9 @@
     hostport     -> sin cambios (ClusterIP interno; el UPF usa hostPort 2152)
     dedicated-ip -> LoadBalancer (MetalLB) en exposure.address, IP compartida AMF/UPF por namespace,
                     externalTrafficPolicy Local (preserva la IP origen del gNB, requisito NP-4).
+                    [1.1.0] La IP se pide SOLO por anotación (MetalLB rechaza anotación +
+                    spec.loadBalancerIP) y el selector es el común de exposición (idéntico en
+                    ambos Services: condición de MetalLB para compartir IP con Local).
     sin contrato -> valores locales (comportamiento upstream).
 */ -}}
 {{- $exposure := include "o5gs.contract.exposure" . | fromYaml }}
@@ -13,7 +16,6 @@
 {{- $_ := set $svc "externalTrafficPolicy" "Local" }}
 {{- else if eq $exposure.mode "dedicated-ip" }}
 {{- $_ := set $svc "type" "LoadBalancer" }}
-{{- $_ := set $svc "loadBalancerIP" $exposure.address }}
 {{- $_ := set $svc "externalTrafficPolicy" "Local" }}
 {{- $_ := set $svc "annotations" (merge (dict "metallb.io/allow-shared-ip" .Release.Namespace "metallb.io/loadBalancerIPs" $exposure.address) ($svc.annotations | default dict)) }}
 {{- end }}
@@ -55,6 +57,9 @@ spec:
   {{- if or (eq $svc.type "LoadBalancer") (eq $svc.type "NodePort") }}
   externalTrafficPolicy: {{ $svc.externalTrafficPolicy | quote }}
   {{- end }}
+  {{- if eq $exposure.mode "dedicated-ip" }}
+  allocateLoadBalancerNodePorts: false
+  {{- end }}
   ports:
     - name: gtpu
       port: {{ $svc.ports.gtpu }}
@@ -69,4 +74,8 @@ spec:
     {{- include "common.tplvalues.render" (dict "value" $svc.extraPorts "context" $) | nindent 4 }}
     {{- end }}
   publishNotReadyAddresses: true
+  {{- if eq $exposure.mode "dedicated-ip" }}
+  selector: {{- include "o5gs.contract.exposedSelector" . | nindent 4 }}
+  {{- else }}
   selector: {{- include "common.labels.matchLabels" . | nindent 4 }}
+  {{- end }}

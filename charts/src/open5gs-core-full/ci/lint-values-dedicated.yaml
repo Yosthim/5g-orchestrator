@@ -1,0 +1,12 @@
+# Values mínimos y válidos del contrato en modo dedicated-ip (MetalLB), para `helm lint` y
+# `helm template`. 192.0.2.10 es una IP de documentación (RFC 5737): para desplegar, sustituir
+# por una IP del IPAddressPool de MetalLB (--set global.exposure.address=<IP>).
+global:
+  plmn: {mcc: "999", mnc: "70"}
+  tac: 1
+  slices: [{sst: 1, sd: "000001"}]
+  dnn: "internet"
+  ueSubnet: "10.45.0.0/16"
+  exposure: {mode: "dedicated-ip", address: "192.0.2.10"}
+subscribers:
+  - {imsi: "999700000000001", k: "465B5CE8B199B49FAA5F0A2EE238A6BC", opc: "E8ED289DEBA952E4283B54E88E6183CA"}

@@ -15,7 +15,7 @@ from tests.conftest import FakeHelmClient
 
 @pytest.fixture
 def seed_settings(tmp_path: Path) -> Settings:
-    (tmp_path / "open5gs-core-full-1.0.0.tgz").write_bytes(b"tgz")
+    (tmp_path / "open5gs-core-full-1.1.0.tgz").write_bytes(b"tgz")
     (tmp_path / "valores-prueba.yaml").write_text("global: {}\n", encoding="utf-8")
     return Settings(
         JWT_SECRET="s", NODE_IP="10.0.2.15", CHARTS_DIR=str(tmp_path),
@@ -34,8 +34,8 @@ def test_seed_creates_everything(
     flavor = db_session.get(Flavor, "small")
     assert (flavor.cpu, flavor.memory, flavor.max_pods) == ("2", "4Gi", 15)
     tpl = db_session.scalar(select(Template))
-    assert (tpl.name, tpl.version) == ("open5gs-core-full", "1.0.0")
-    assert tpl.chart_path.endswith("open5gs-core-full-1.0.0.tgz")
+    assert (tpl.name, tpl.version) == ("open5gs-core-full", "1.1.0")
+    assert tpl.chart_path.endswith("open5gs-core-full-1.1.0.tgz")
     assert call_log == ["helm.lint", "helm.template", "helm.show_chart"]
 
 

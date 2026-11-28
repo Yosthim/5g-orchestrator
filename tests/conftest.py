@@ -143,7 +143,7 @@ class FakeHelmClient:
 
     def show_chart(self, chart_path: str) -> dict[str, str]:
         self.call_log.append("helm.show_chart")
-        return {"name": "open5gs-core-full", "version": "1.0.0"}
+        return {"name": "open5gs-core-full", "version": "1.1.0"}
 
 
 class RecordingOrchestration:
@@ -208,7 +208,7 @@ def seeded(db_session: Session) -> Seeded:
     user = User(email=SEED_EMAIL, password_hash=hash_password(SEED_PASSWORD), role="student")
     flavor = Flavor(id="small", cpu="2", memory="4Gi", max_pods=15)
     template = Template(
-        name="open5gs-core-full", version="1.0.0", chart_path="charts/open5gs-core-full-1.0.0.tgz"
+        name="open5gs-core-full", version="1.1.0", chart_path="charts/open5gs-core-full-1.1.0.tgz"
     )
     db_session.add_all([user, flavor, template])
     db_session.commit()

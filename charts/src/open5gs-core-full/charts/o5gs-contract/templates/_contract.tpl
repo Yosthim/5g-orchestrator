@@ -189,3 +189,19 @@ mode: {{ $e.mode | default "" | quote }}
 address: {{ $e.address | default "" | quote }}
 ngapNodePort: {{ $e.ngapNodePort | default 0 | int }}
 {{- end -}}
+
+{{/*
+  Etiqueta común de los pods expuestos a la RAN (AMF y UPF) y selector de los Services de
+  exposición en dedicated-ip. MetalLB solo comparte una IP entre dos Services con
+  externalTrafficPolicy Local si sus selectores son IDÉNTICOS (verificado con MetalLB v0.14.9,
+  docs/spike-netpol.md): ambos Services seleccionan los dos pods y el targetPort por nombre
+  (ngap / gtpu) deja en cada puerto solo al pod que lo declara.
+*/}}
+{{- define "o5gs.contract.exposedLabel" -}}
+o5gs-contract/exposed: "true"
+{{- end -}}
+
+{{- define "o5gs.contract.exposedSelector" -}}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{ include "o5gs.contract.exposedLabel" . }}
+{{- end -}}

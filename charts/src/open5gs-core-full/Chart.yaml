@@ -4,11 +4,13 @@ description: >-
   Core 5G SA (Open5GS 2.7.5) para testbeds efímeros del motor de orquestación.
   Fork de Gradiant/5g-charts (charts/open5gs) adaptado al contrato de plantilla (doc maestro 4.2).
 type: application
-version: 1.0.0
+version: 1.1.0
 appVersion: "2.7.5"
 home: https://github.com/gradiant/5g-charts
 keywords: [5g, open5gs, testbed]
 annotations:
+  # versión del contrato de plantilla que implementa (docs/template-contract.md)
+  contract: "1.1"
   # trazabilidad del fork (reproducibilidad)
   upstream.repo: https://github.com/Gradiant/5g-charts
   upstream.commit: 3f998fb7c5221589957593cf7b046eabb8aecb55

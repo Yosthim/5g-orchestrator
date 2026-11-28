@@ -50,7 +50,7 @@ def test_deploy_happy_path_active(
         "managed-by": "5g-orchestrator", "testbed-id": "tb-id-1", "owner-id": str(tb.user_id),
     }
     assert (fake_helm.last_release, fake_helm.last_namespace) == ("core", "tb-1-aaaa")
-    assert fake_helm.last_chart == "charts/open5gs-core-full-1.0.0.tgz"
+    assert fake_helm.last_chart == "charts/open5gs-core-full-1.1.0.tgz"
 
 
 def test_deploy_order_ns_before_helm(

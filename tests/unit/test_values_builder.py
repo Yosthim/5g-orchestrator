@@ -69,7 +69,7 @@ def test_values_builder_validates_against_chart(tmp_path: Path) -> None:
     """Cierra el lazo motor↔contrato: ``helm template`` del tgz real con el dict generado."""
 
     helm = shutil.which("helm")
-    chart = Path(__file__).resolve().parents[2] / "charts" / "open5gs-core-full-1.0.0.tgz"
+    chart = Path(__file__).resolve().parents[2] / "charts" / "open5gs-core-full-1.1.0.tgz"
     if helm is None or not chart.is_file():
         pytest.skip("requiere el binario helm y el tgz de F1a")
     values_file = tmp_path / "values.yaml"

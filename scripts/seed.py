@@ -16,7 +16,7 @@ from app.core.security import hash_password
 from app.db.models import Flavor, Template, User
 from app.orchestration.helm_client import HelmClient, HelmError
 
-DEFAULT_CHART = "open5gs-core-full-1.0.0.tgz"
+DEFAULT_CHART = "open5gs-core-full-1.1.0.tgz"
 EXAMPLE_VALUES = "valores-prueba.yaml"
 
 

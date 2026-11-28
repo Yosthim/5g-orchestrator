@@ -1,4 +1,4 @@
-"""API de testbeds: creación, consulta, eliminación y connection-info."""
+"""API de testbeds: creación, consulta, eliminación, connection-info y multiusuario (F2)."""
 
 import json
 import re
@@ -8,14 +8,19 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.models import Testbed
+from app.core.config import Settings
+from app.core.security import create_access_token
+from app.db.models import Testbed, User
 from app.schemas.testbed import PodStatus, ServiceInfo, ServicePort
 from tests.conftest import (
+    ADMIN_EMAIL,
+    OTHER_EMAIL,
     FakeHelmClient,
     FakeK8sClient,
     RecordingOrchestration,
     Seeded,
     build_payload,
+    login_headers,
 )
 
 K = "465B5CE8B199B49FAA5F0A2EE238A6BC"
@@ -23,10 +28,14 @@ OPC = "E8ED289DEBA952E4283B54E88E6183CA"
 HEX32 = re.compile(r"^[0-9A-F]{32}$")
 
 
-def _insertar(db: Session, seeded: Seeded, state: str, name: str = "uno", ip: str | None = None):
+def _insertar(
+    db: Session, seeded: Seeded, state: str, name: str = "uno", ip: str | None = None,
+    user_id: int | None = None,
+):
+    uid = seeded.user.id if user_id is None else user_id
     tb = Testbed(
-        id=f"id-{name}", user_id=seeded.user.id, template_id=seeded.template.id,
-        flavor_id="small", name=name, namespace=f"tb-1-{name}", state=state,
+        id=f"id-{uid}-{name}", user_id=uid, template_id=seeded.template.id,
+        flavor_id="small", name=name, namespace=f"tb-{uid}-{name}", state=state,
         network_config=json.dumps({
             "mcc": "999", "mnc": "70", "tac": 1, "slices": [{"sst": 1, "sd": "000001"}],
             "dnn": "internet", "ue_subnet": "10.45.0.0/16",
@@ -396,3 +405,185 @@ def test_conninfo_only_imsis(
     body = client.get(f"/testbeds/{tb.id}/connection-info", headers=auth_headers).json()
 
     assert body["subscribers"] == [{"imsi": "999700000000001"}]
+
+
+# ================================================================ F2 — multiusuario
+# ------------------------------------------------------------- ownership (A2-2)
+
+
+def test_get_foreign_testbed_403(
+    client: TestClient, db_session: Session, seeded: Seeded, other_user: User
+) -> None:
+    tb = _insertar(db_session, seeded, "ACTIVE", ip="10.0.2.15")
+    h2 = login_headers(client, OTHER_EMAIL)
+
+    resp = client.get(f"/testbeds/{tb.id}", headers=h2)
+
+    assert resp.status_code == 403 and resp.json()["code"] == "NOT_OWNER"
+
+
+def test_delete_foreign_testbed_403(
+    recording_client: TestClient, db_session: Session, seeded: Seeded, other_user: User,
+    recorder: RecordingOrchestration,
+) -> None:
+    tb = _insertar(db_session, seeded, "ACTIVE", ip="10.0.2.15")
+    h2 = login_headers(recording_client, OTHER_EMAIL)
+
+    resp = recording_client.delete(f"/testbeds/{tb.id}", headers=h2)
+
+    assert resp.status_code == 403 and resp.json()["code"] == "NOT_OWNER"
+    assert recorder.deletes == []
+    db_session.refresh(tb)
+    assert tb.state == "ACTIVE"
+
+
+def test_conninfo_foreign_testbed_403(
+    client: TestClient, db_session: Session, seeded: Seeded, other_user: User
+) -> None:
+    tb = _insertar(db_session, seeded, "ACTIVE", ip="10.0.2.15")
+    h2 = login_headers(client, OTHER_EMAIL)
+
+    resp = client.get(f"/testbeds/{tb.id}/connection-info", headers=h2)
+
+    assert resp.status_code == 403 and resp.json()["code"] == "NOT_OWNER"
+
+
+def test_foreign_unknown_testbed_still_404(
+    client: TestClient, seeded: Seeded, other_user: User
+) -> None:
+    resp = client.get("/testbeds/no-existe", headers=login_headers(client, OTHER_EMAIL))
+
+    assert resp.status_code == 404 and resp.json()["code"] == "TESTBED_NOT_FOUND"
+
+
+def test_admin_can_access_any(
+    recording_client: TestClient, db_session: Session, seeded: Seeded, admin_user: User,
+    recorder: RecordingOrchestration,
+) -> None:
+    tb = _insertar(db_session, seeded, "ACTIVE", ip="10.0.2.15")
+    ha = login_headers(recording_client, ADMIN_EMAIL)
+
+    detalle = recording_client.get(f"/testbeds/{tb.id}", headers=ha)
+    conn = recording_client.get(f"/testbeds/{tb.id}/connection-info", headers=ha)
+    borrado = recording_client.delete(f"/testbeds/{tb.id}", headers=ha)
+
+    assert (detalle.status_code, conn.status_code, borrado.status_code) == (200, 200, 202)
+    assert recorder.deletes == [tb.id]
+
+
+def test_role_read_from_db_not_token(
+    client: TestClient, db_session: Session, seeded: Seeded, other_user: User,
+    settings: Settings,
+) -> None:
+    tb = _insertar(db_session, seeded, "ACTIVE", ip="10.0.2.15")
+    # Token bien firmado con claim role=admin para una fila que es student.
+    forjado = create_access_token(other_user.id, "admin", settings)
+    h = {"Authorization": f"Bearer {forjado}"}
+
+    resp = client.get(f"/testbeds/{tb.id}", headers=h)
+    listado = client.get("/testbeds", params={"all": "true"}, headers=h)
+
+    assert resp.status_code == 403 and resp.json()["code"] == "NOT_OWNER"
+    assert listado.status_code == 200 and listado.json() == []
+
+
+def test_namespace_includes_user_id(
+    recording_client: TestClient, seeded: Seeded, other_user: User
+) -> None:
+    h2 = login_headers(recording_client, OTHER_EMAIL)
+
+    resp = recording_client.post("/testbeds", json=build_payload(), headers=h2)
+
+    assert resp.status_code == 202
+    assert re.fullmatch(rf"tb-{other_user.id}-[0-9a-f]{{8}}", resp.json()["namespace"])
+    assert other_user.id != seeded.user.id
+
+
+# ------------------------------------------------------------- cuota (A2-3)
+# Filas de apoyo con external_ip distintas de NODE_IP (o NULL): el índice único parcial
+# impide dos no terminales con la IP del nodo (spec F2 §5 #2).
+
+
+def test_user_quota_exceeded_409(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], db_session: Session,
+    seeded: Seeded, recorder: RecordingOrchestration,
+) -> None:
+    _insertar(db_session, seeded, "ACTIVE", name="a", ip="192.0.2.10")
+    _insertar(db_session, seeded, "ERROR", name="b", ip="192.0.2.11")
+
+    resp = recording_client.post("/testbeds", json=build_payload(), headers=rec_auth_headers)
+
+    assert resp.status_code == 409 and resp.json()["code"] == "USER_QUOTA_EXCEEDED"
+    assert recorder.deploys == []
+
+
+def test_quota_checked_before_ip_conflict(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], db_session: Session,
+    seeded: Seeded,
+) -> None:
+    _insertar(db_session, seeded, "ACTIVE", name="a", ip="10.0.2.15")  # ocupa la IP del nodo
+    _insertar(db_session, seeded, "CREATING", name="b", ip=None)
+
+    resp = recording_client.post("/testbeds", json=build_payload(), headers=rec_auth_headers)
+
+    assert resp.status_code == 409 and resp.json()["code"] == "USER_QUOTA_EXCEEDED"
+
+
+def test_terminated_not_counted_in_quota(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], db_session: Session,
+    seeded: Seeded,
+) -> None:
+    _insertar(db_session, seeded, "TERMINATED", name="a", ip="10.0.2.15")
+    _insertar(db_session, seeded, "TERMINATED", name="b", ip="10.0.2.15")
+
+    resp = recording_client.post("/testbeds", json=build_payload(), headers=rec_auth_headers)
+
+    assert resp.status_code == 202
+
+
+def test_quota_is_per_user(
+    recording_client: TestClient, db_session: Session, seeded: Seeded, other_user: User
+) -> None:
+    _insertar(db_session, seeded, "ACTIVE", name="a", ip="192.0.2.10")
+    _insertar(db_session, seeded, "ACTIVE", name="b", ip="192.0.2.11")
+    h2 = login_headers(recording_client, OTHER_EMAIL)
+
+    resp = recording_client.post("/testbeds", json=build_payload(), headers=h2)
+
+    assert resp.status_code == 202
+
+
+# ------------------------------------------------------------- listado (A2-4)
+
+
+def test_list_own_only(
+    client: TestClient, auth_headers: dict[str, str], db_session: Session, seeded: Seeded,
+    other_user: User,
+) -> None:
+    _insertar(db_session, seeded, "ACTIVE", name="mio", ip="192.0.2.10")
+    _insertar(db_session, seeded, "ACTIVE", name="ajeno", ip="192.0.2.11", user_id=other_user.id)
+    h2 = login_headers(client, OTHER_EMAIL)
+
+    propios1 = client.get("/testbeds", headers=auth_headers).json()
+    propios2 = client.get("/testbeds", headers=h2).json()
+    con_all = client.get("/testbeds", params={"all": "true"}, headers=auth_headers).json()
+
+    assert [t["name"] for t in propios1] == ["mio"]
+    assert [t["name"] for t in propios2] == ["ajeno"]
+    assert [t["name"] for t in con_all] == ["mio"]  # ?all ignorado para student
+
+
+def test_list_all_admin(
+    client: TestClient, db_session: Session, seeded: Seeded, other_user: User,
+    admin_user: User,
+) -> None:
+    _insertar(db_session, seeded, "ACTIVE", name="uno", ip="192.0.2.10")
+    _insertar(db_session, seeded, "ACTIVE", name="dos", ip="192.0.2.11", user_id=other_user.id)
+    _insertar(db_session, seeded, "TERMINATED", name="tres", user_id=admin_user.id)
+    ha = login_headers(client, ADMIN_EMAIL)
+
+    todos = client.get("/testbeds", params={"all": "true"}, headers=ha).json()
+    propios = client.get("/testbeds", headers=ha).json()
+
+    assert {t["name"] for t in todos} == {"uno", "dos", "tres"}
+    assert [t["name"] for t in propios] == ["tres"]

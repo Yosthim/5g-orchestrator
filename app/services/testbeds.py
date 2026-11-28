@@ -7,7 +7,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -40,6 +40,11 @@ def _iso(dt: datetime) -> str:
     return dt.isoformat()
 
 
+def _es_admin(user: User) -> bool:
+    # Rol de la fila en DB (cargada por get_current_user), nunca el claim del token.
+    return user.role == "admin"
+
+
 class TestbedService:
     __test__ = False
 
@@ -59,6 +64,23 @@ class TestbedService:
 
         cfg = payload.network_config
         self._validar_ue_subnet(cfg)
+
+        # Cuota por usuario ANTES del conflicto de IP (spec F2 §5 #1): en hostport el índice
+        # de external_ip ya limita a uno en todo el sistema y el código debe ser determinista.
+        # Cuenta todo estado != TERMINATED (ERROR incluido).
+        activos = db.scalar(
+            select(func.count())
+            .select_from(Testbed)
+            .where(Testbed.user_id == user.id, Testbed.state != State.TERMINATED.value)
+        )
+        limite = self._settings.MAX_TESTBEDS_PER_USER
+        if (activos or 0) >= limite:
+            raise ApiError(
+                409,
+                "USER_QUOTA_EXCEEDED",
+                f"Alcanzaste el límite de {limite} testbeds no terminados; "
+                "elimina alguno antes de crear otro",
+            )
 
         if db.scalar(
             select(Testbed.id).where(Testbed.user_id == user.id, Testbed.name == payload.name)
@@ -127,19 +149,22 @@ class TestbedService:
                     f"del clúster {reservada}",
                 )
 
-    def list_for(self, user: User) -> list[Testbed]:
-        return list(
-            self._db.scalars(
-                select(Testbed)
-                .where(Testbed.user_id == user.id)
-                .order_by(Testbed.created_at.desc())
-            )
-        )
+    def list_for(self, user: User, all: bool = False) -> list[Testbed]:
+        """Testbeds propios; con ``all=True`` todos, pero solo si el usuario es admin."""
+
+        stmt = select(Testbed).order_by(Testbed.created_at.desc())
+        if not (all and _es_admin(user)):
+            stmt = stmt.where(Testbed.user_id == user.id)
+        return list(self._db.scalars(stmt))
 
     def get_owned(self, user: User, testbed_id: str) -> Testbed:
+        """404 si no existe; 403 ``NOT_OWNER`` si es ajeno y el usuario no es admin."""
+
         tb = self._db.get(Testbed, testbed_id)
-        if tb is None or tb.user_id != user.id:
+        if tb is None:
             raise ApiError(404, "TESTBED_NOT_FOUND", "El testbed no existe")
+        if tb.user_id != user.id and not _es_admin(user):
+            raise ApiError(403, "NOT_OWNER", "No tienes permiso sobre este testbed")
         return tb
 
     def summary(self, tb: Testbed) -> TestbedSummary:

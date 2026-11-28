@@ -7,7 +7,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import HTTPException, RequestValidationError
 from fastapi.responses import JSONResponse
 
-from app.api.routers import auth, health, testbeds
+from app.api.routers import auth, health, testbeds, users
 from app.services.errors import ApiError
 
 
@@ -54,12 +54,13 @@ def _validation_handler(request: Request, exc: RequestValidationError) -> JSONRe
 def create_app() -> FastAPI:
     """Construye la instancia FastAPI."""
 
-    app = FastAPI(title="5G Orchestrator", version="0.1.0")
+    app = FastAPI(title="5G Orchestrator", version="0.2.0")
     app.add_exception_handler(HTTPException, _error_handler)
     app.add_exception_handler(ApiError, _api_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_handler)
     app.include_router(health.router)
     app.include_router(auth.router)
+    app.include_router(users.router)
     app.include_router(testbeds.router)
     return app
 

@@ -14,6 +14,7 @@ from app.orchestration.helm_client import HelmClient
 from app.orchestration.k8s_client import K8sClient
 from app.orchestration.service import OrchestrationService
 from app.services.testbeds import TestbedService
+from app.services.users import UserService
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 
@@ -56,10 +57,26 @@ def get_current_user(
         payload = decode_token(token, settings)
     except InvalidTokenError as exc:
         raise _no_autorizado("Token inválido o expirado") from exc
+    # El rol que decide el acceso es el de la fila en DB, nunca el claim del token.
     user = db.get(User, payload.sub)
     if user is None:
         raise _no_autorizado("El usuario del token no existe")
     return user
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    """Exige rol ``admin`` (leído de la DB); ``403 NOT_ADMIN`` en otro caso."""
+
+    if user.role != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail={"detail": "Operación reservada a administradores", "code": "NOT_ADMIN"},
+        )
+    return user
+
+
+def get_user_service(db: Session = Depends(get_db)) -> UserService:
+    return UserService(db)
 
 
 def get_orchestration(

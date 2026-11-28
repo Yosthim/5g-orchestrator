@@ -310,6 +310,37 @@ def rec_auth_headers(recording_client: TestClient, seeded: Seeded) -> dict[str, 
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
+OTHER_EMAIL = "otro@example.com"
+ADMIN_EMAIL = "admin@example.com"
+
+
+def make_user(db: Session, email: str, role: str = "student") -> User:
+    """Inserta un usuario con la clave de pruebas ``SEED_PASSWORD``."""
+
+    user = User(email=email, password_hash=hash_password(SEED_PASSWORD), role=role)
+    db.add(user)
+    db.commit()
+    return user
+
+
+def login_headers(client: TestClient, email: str, password: str = SEED_PASSWORD) -> dict[str, str]:
+    resp = client.post("/auth/login", data={"username": email, "password": password})
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
+@pytest.fixture
+def other_user(db_session: Session, seeded: Seeded) -> User:
+    """Segundo estudiante (no propietario de los testbeds del usuario seed)."""
+
+    return make_user(db_session, OTHER_EMAIL)
+
+
+@pytest.fixture
+def admin_user(db_session: Session, seeded: Seeded) -> User:
+    return make_user(db_session, ADMIN_EMAIL, role="admin")
+
+
 def build_payload(**overrides: Any) -> dict[str, Any]:
     """Cuerpo válido de ``POST /testbeds`` (PLMN 999/70, un suscriptor sin claves)."""
 

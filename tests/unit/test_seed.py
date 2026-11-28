@@ -1,4 +1,5 @@
-"""scripts/seed.py: usuario, flavor y plantilla (solo si lint+template pasan)."""
+"""scripts/seed.py: usuarios (estudiante y admin), flavor y plantilla (solo si lint+template
+pasan)."""
 
 from pathlib import Path
 
@@ -20,6 +21,7 @@ def seed_settings(tmp_path: Path) -> Settings:
     return Settings(
         JWT_SECRET="s", NODE_IP="10.0.2.15", CHARTS_DIR=str(tmp_path),
         SEED_EMAIL="seed@example.com", SEED_PASSWORD="clave-123",
+        SEED_ADMIN_EMAIL="Admin@Example.com", SEED_ADMIN_PASSWORD="clave-admin-123",
     )
 
 
@@ -28,7 +30,7 @@ def test_seed_creates_everything(
 ) -> None:
     seed(db_session, fake_helm, seed_settings)  # type: ignore[arg-type]
 
-    user = db_session.scalar(select(User))
+    user = db_session.scalar(select(User).where(User.role == "student"))
     assert user.email == "seed@example.com" and user.role == "student"
     assert verify_password("clave-123", user.password_hash)
     flavor = db_session.get(Flavor, "small")
@@ -45,7 +47,7 @@ def test_seed_is_idempotent(
     seed(db_session, fake_helm, seed_settings)  # type: ignore[arg-type]
     seed(db_session, fake_helm, seed_settings)  # type: ignore[arg-type]
 
-    assert len(db_session.scalars(select(User)).all()) == 1
+    assert len(db_session.scalars(select(User)).all()) == 2  # estudiante + admin
     assert len(db_session.scalars(select(Template)).all()) == 1
     assert len(db_session.scalars(select(Flavor)).all()) == 1
 
@@ -74,7 +76,30 @@ def test_seed_rejects_template_when_lint_fails(
 
 
 def test_seed_requires_password(db_session: Session, fake_helm: FakeHelmClient) -> None:
-    sin_clave = Settings(JWT_SECRET="s", NODE_IP="10.0.2.15", SEED_PASSWORD=None)
+    sin_clave = Settings(
+        JWT_SECRET="s", NODE_IP="10.0.2.15", SEED_PASSWORD=None, SEED_ADMIN_PASSWORD="x" * 8
+    )
 
     with pytest.raises(SeedError):
         seed(db_session, fake_helm, sin_clave)  # type: ignore[arg-type]
+
+
+def test_seed_creates_admin(
+    db_session: Session, fake_helm: FakeHelmClient, seed_settings: Settings
+) -> None:
+    seed(db_session, fake_helm, seed_settings)  # type: ignore[arg-type]
+
+    admin = db_session.scalar(select(User).where(User.role == "admin"))
+    assert admin.email == "admin@example.com"  # normalizado a minúsculas
+    assert verify_password("clave-admin-123", admin.password_hash)
+
+
+def test_seed_requires_admin_password(
+    db_session: Session, fake_helm: FakeHelmClient, seed_settings: Settings
+) -> None:
+    sin_admin = seed_settings.model_copy(update={"SEED_ADMIN_PASSWORD": None})
+
+    with pytest.raises(SeedError):
+        seed(db_session, fake_helm, sin_admin)  # type: ignore[arg-type]
+
+    assert db_session.scalars(select(User)).all() == []

@@ -1,6 +1,6 @@
 """Router de testbeds. Sin lógica de negocio: delega en los servicios."""
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 
 from app.api.deps import get_current_user, get_orchestration, get_testbed_service
 from app.core.config import Settings, get_settings
@@ -47,10 +47,11 @@ def create_testbed(
 
 @router.get("")
 def list_testbeds(
+    all: bool = Query(False, description="Solo admin: lista los testbeds de todos los usuarios"),
     user: User = Depends(get_current_user),
     svc: TestbedService = Depends(get_testbed_service),
 ) -> list[TestbedSummary]:
-    return [svc.summary(tb) for tb in svc.list_for(user)]
+    return [svc.summary(tb) for tb in svc.list_for(user, all=all)]
 
 
 @router.get("/{testbed_id}")

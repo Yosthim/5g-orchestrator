@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     SEED_EMAIL: str = "estudiante@example.com"
     SEED_PASSWORD: str | None = None
 
+    # --- Fase 2 ---
+    MAX_TESTBEDS_PER_USER: int = 2  # testbeds no terminales por usuario
+    SEED_ADMIN_EMAIL: str = "admin@example.com"
+    SEED_ADMIN_PASSWORD: str | None = None
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

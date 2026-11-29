@@ -1,0 +1,69 @@
+# Pods del spike (spec-fase-4 §2.3). spike-a = testbed A · spike-b = otro testbed · spike-ran = RAN (IPPool ran-emu)
+# Se aplica con: envsubst '$IMG $GNB_OK $GNB_OTRO' < spike-pods.yaml | kubectl apply -f -
+apiVersion: v1
+kind: Pod
+metadata:
+  name: amf
+  namespace: spike-a
+  labels: {app.kubernetes.io/name: amf, spike/exposed: "true"}
+spec:
+  containers:
+  - name: p
+    image: ${IMG}
+    command: ["sh", "-c", "cd /t; for a in 'sctp 38412' 'sctp 38413' 'tcp 7777'; do python3 -u probe.py srv $a & done; wait"]
+    ports: [{name: ngap, containerPort: 38412, protocol: SCTP}]
+    volumeMounts: [{name: t, mountPath: /t}]
+  volumes: [{name: t, configMap: {name: probe}}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: upf
+  namespace: spike-a
+  labels: {app.kubernetes.io/name: upf, spike/exposed: "true"}
+spec:
+  containers:
+  - name: p
+    image: ${IMG}
+    command: ["sh", "-c", "cd /t; for a in 'udp 2152' 'tcp 7777'; do python3 -u probe.py srv $a & done; wait"]
+    ports: [{name: gtpu, containerPort: 2152, protocol: UDP}]
+    volumeMounts: [{name: t, mountPath: /t}]
+  volumes: [{name: t, configMap: {name: probe}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: peer, namespace: spike-a, labels: {app.kubernetes.io/name: nrf}}
+spec:
+  containers:
+  - {name: p, image: "${IMG}", command: ["sleep", "infinity"], volumeMounts: [{name: t, mountPath: /t}]}
+  volumes: [{name: t, configMap: {name: probe}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: intruso, namespace: spike-b}
+spec:
+  containers:
+  - {name: p, image: "${IMG}", command: ["python3", "-u", "/t/probe.py", "srv", "tcp", "7777"], volumeMounts: [{name: t, mountPath: /t}]}
+  volumes: [{name: t, configMap: {name: probe}}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gnb-ok
+  namespace: spike-ran
+  annotations: {cni.projectcalico.org/ipAddrs: '["${GNB_OK}"]'}
+spec:
+  containers:
+  - {name: p, image: "${IMG}", command: ["python3", "-u", "/t/probe.py", "srv", "udp", "2152"], volumeMounts: [{name: t, mountPath: /t}]}
+  volumes: [{name: t, configMap: {name: probe}}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gnb-otro
+  namespace: spike-ran
+  annotations: {cni.projectcalico.org/ipAddrs: '["${GNB_OTRO}"]'}
+spec:
+  containers:
+  - {name: p, image: "${IMG}", command: ["sleep", "infinity"], volumeMounts: [{name: t, mountPath: /t}]}
+  volumes: [{name: t, configMap: {name: probe}}]

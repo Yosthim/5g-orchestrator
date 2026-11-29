@@ -1,0 +1,45 @@
+# NP-1…NP-5 del doc maestro §7.2, tal como las generará isolation.py (golden de test_netpols_np1_to_np5).
+# policyTypes explícito en las cinco. Se aplican con -n <ns> y, paso a paso, con -l step=<n>.
+# Variables: ALLOWED_RAN_CIDR, POD_CIDR, SERVICE_CIDR
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, labels: {step: "1"}}
+spec: {podSelector: {}, policyTypes: [Ingress, Egress]}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-intra-namespace, labels: {step: "2"}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+  ingress: [{from: [{podSelector: {}}]}]
+  egress: [{to: [{podSelector: {}}]}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-dns, labels: {step: "3"}}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+  - to: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}}]
+    ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-external-ran, labels: {step: "4"}}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+  - from: [{ipBlock: {cidr: "${ALLOWED_RAN_CIDR}"}}]
+    ports: [{protocol: SCTP, port: 38412}, {protocol: UDP, port: 2152}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-upf-n6-egress, labels: {step: "5"}}
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: upf}}
+  policyTypes: [Egress]
+  egress:
+  - to: [{ipBlock: {cidr: 0.0.0.0/0, except: ["${POD_CIDR}", "${SERVICE_CIDR}"]}}]

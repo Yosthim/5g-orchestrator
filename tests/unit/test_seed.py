@@ -17,7 +17,8 @@ from tests.conftest import FakeHelmClient
 @pytest.fixture
 def seed_settings(tmp_path: Path) -> Settings:
     (tmp_path / "open5gs-core-full-1.1.0.tgz").write_bytes(b"tgz")
-    (tmp_path / "valores-prueba.yaml").write_text("global: {}\n", encoding="utf-8")
+    for values in ("valores-prueba.yaml", "valores-dedicated.yaml"):
+        (tmp_path / values).write_text("global: {}\n", encoding="utf-8")
     return Settings(
         JWT_SECRET="s", NODE_IP="10.0.2.15", CHARTS_DIR=str(tmp_path),
         SEED_EMAIL="seed@example.com", SEED_PASSWORD="clave-123",
@@ -35,10 +36,16 @@ def test_seed_creates_everything(
     assert verify_password("clave-123", user.password_hash)
     flavor = db_session.get(Flavor, "small")
     assert (flavor.cpu, flavor.memory, flavor.max_pods) == ("2", "4Gi", 15)
+    medium = db_session.get(Flavor, "medium")
+    assert (medium.cpu, medium.memory, medium.max_pods) == ("4", "8Gi", 20)
     tpl = db_session.scalar(select(Template))
     assert (tpl.name, tpl.version) == ("open5gs-core-full", "1.1.0")
     assert tpl.chart_path.endswith("open5gs-core-full-1.1.0.tgz")
-    assert call_log == ["helm.lint", "helm.template", "helm.show_chart"]
+    assert tpl.created_by is not None and tpl.is_active
+    assert call_log == ["helm.lint", "helm.template"] * 2 + ["helm.show_chart"]
+    assert fake_helm.lint_calls == ["valores-prueba.yaml", "valores-dedicated.yaml"]
+    # Registro in situ: el tgz que ya vive en CHARTS_DIR no se toca.
+    assert (Path(seed_settings.CHARTS_DIR) / "open5gs-core-full-1.1.0.tgz").read_bytes() == b"tgz"
 
 
 def test_seed_is_idempotent(
@@ -49,7 +56,7 @@ def test_seed_is_idempotent(
 
     assert len(db_session.scalars(select(User)).all()) == 2  # estudiante + admin
     assert len(db_session.scalars(select(Template)).all()) == 1
-    assert len(db_session.scalars(select(Flavor)).all()) == 1
+    assert len(db_session.scalars(select(Flavor)).all()) == 2  # small + medium
 
 
 def test_seed_rejects_template_when_template_fails(
@@ -73,6 +80,17 @@ def test_seed_rejects_template_when_lint_fails(
 
     assert db_session.scalars(select(Template)).all() == []
     assert "helm.template" not in call_log
+
+
+def test_seed_rejects_template_when_dedicated_fails(
+    db_session: Session, fake_helm: FakeHelmClient, seed_settings: Settings
+) -> None:
+    fake_helm.template_result = {"valores-dedicated.yaml": "error"}
+
+    with pytest.raises(SeedError):
+        seed(db_session, fake_helm, seed_settings)  # type: ignore[arg-type]
+
+    assert db_session.scalars(select(Template)).all() == []
 
 
 def test_seed_requires_password(db_session: Session, fake_helm: FakeHelmClient) -> None:

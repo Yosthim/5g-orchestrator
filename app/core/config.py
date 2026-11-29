@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     SEED_ADMIN_EMAIL: str = "admin@example.com"
     SEED_ADMIN_PASSWORD: str | None = None
 
+    # --- Fase 3 ---
+    MAX_CHART_BYTES: int = 5 * 1024 * 1024  # tope de subida de un .tgz de plantilla
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

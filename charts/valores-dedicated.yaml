@@ -1,0 +1,27 @@
+# valores-dedicated.yaml — values de ejemplo del contrato en modo dedicated-ip (MetalLB).
+#
+# Junto con valores-prueba.yaml (hostport), el motor los usa al registrar una plantilla
+# (POST /templates y seed): la plantilla debe pasar `helm lint` y `helm template` con ambos.
+# Mismo PLMN y suscriptores que valores-prueba.yaml; en este modo NO se envía ngapNodePort.
+# 192.0.2.10 es una IP de documentación (RFC 5737): solo sirve para renderizar.
+# K/OPc: claves de prueba públicas de los ejemplos de Open5GS/UERANSIM. NUNCA usar en producción.
+global:
+  plmn: {mcc: "999", mnc: "70"}
+  tac: 1
+  slices:
+    - {sst: 1, sd: "000001"}
+    - {sst: 1}
+  dnn: "internet"
+  ueSubnet: "10.45.0.0/16"
+  exposure:
+    mode: "dedicated-ip"
+    address: "192.0.2.10"
+
+subscribers:
+  - imsi: "999700000000001"
+    k:    "465B5CE8B199B49FAA5F0A2EE238A6BC"
+    opc:  "E8ED289DEBA952E4283B54E88E6183CA"
+  - imsi: "999700000000002"
+    k:    "465B5CE8B199B49FAA5F0A2EE238A6BC"
+    opc:  "E8ED289DEBA952E4283B54E88E6183CA"
+    slice: {sst: 1}

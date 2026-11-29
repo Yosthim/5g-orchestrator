@@ -41,4 +41,6 @@ known-third-party = ["alembic"]
 
 [tool.ruff.lint.flake8-bugbear]
 # Patrón de inyección de dependencias de FastAPI: Depends(...) en el default es idiomático.
-extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Path", "fastapi.Body"]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Path", "fastapi.Body",
+    "fastapi.File", "fastapi.Form",
+]

@@ -1,9 +1,16 @@
-"""Construcción de los values del chart según el contrato de plantilla v1.0."""
+"""Construcción de los values del chart según el contrato de plantilla v1.1.
+
+Los values de v1.1 son idénticos a los de v1.0 (docs/template-contract.md §8).
+"""
 
 from typing import Any
 
 from app.db.models import Flavor, Template
 from app.schemas.testbed import NetworkConfig
+
+# Versión mayor del contrato que implementa este módulo. El registro de plantillas
+# rechaza charts cuya ``annotations.contract`` declare otra versión mayor.
+CONTRACT_MAJOR = 1
 
 
 def build_values(

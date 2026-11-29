@@ -13,6 +13,7 @@ os.environ.setdefault("NODE_IP", "10.0.2.15")
 
 from collections.abc import Callable, Iterator  # noqa: E402
 from dataclasses import dataclass  # noqa: E402
+from pathlib import Path  # noqa: E402
 from typing import Any  # noqa: E402
 
 import pytest  # noqa: E402
@@ -104,14 +105,34 @@ class FakeK8sClient:
         return list(self.services_by_ns.get(namespace, []))
 
 
+ResultadoHelm = str | dict[str, str]  # "ok" | "error" | {nombre_archivo_values: "ok"|"error"}
+
+
+def _resultado(config: ResultadoHelm, values_file: str) -> str:
+    if isinstance(config, dict):
+        return config.get(Path(values_file).name, "ok")
+    return config
+
+
 class FakeHelmClient:
-    """Doble del ``HelmClient``: captura los values y simula ok/error/timeout."""
+    """Doble del ``HelmClient``: captura los values y simula ok/error/timeout.
+
+    ``lint_result``/``template_result`` aceptan un resultado global o uno por archivo de
+    values (clave = nombre del archivo). ``lint_calls``/``template_calls`` registran el
+    nombre del archivo de values de cada llamada y ``charts_seen`` la ruta del chart.
+    """
 
     def __init__(self, call_log: list[str] | None = None) -> None:
         self.call_log: list[str] = call_log if call_log is not None else []
         self.install_result = "ok"  # ok | error | timeout
-        self.lint_result = "ok"  # ok | error
-        self.template_result = "ok"  # ok | error
+        self.lint_result: ResultadoHelm = "ok"
+        self.template_result: ResultadoHelm = "ok"
+        self.show_chart_result: dict[str, str | None] = {
+            "name": "open5gs-core-full", "version": "1.1.0", "contract": "1.1",
+        }
+        self.lint_calls: list[str] = []
+        self.template_calls: list[str] = []
+        self.charts_seen: list[str] = []
         self.last_values: dict[str, Any] | None = None
         self.last_release: str | None = None
         self.last_namespace: str | None = None
@@ -133,17 +154,22 @@ class FakeHelmClient:
 
     def lint(self, chart_path: str, values_file: str) -> None:
         self.call_log.append("helm.lint")
-        if self.lint_result == "error":
-            raise HelmError("lint falló")
+        self.lint_calls.append(Path(values_file).name)
+        self.charts_seen.append(chart_path)
+        if _resultado(self.lint_result, values_file) == "error":
+            raise HelmError("lint falló", returncode=1, stderr="lint falló")
 
     def template(self, chart_path: str, values_file: str) -> None:
         self.call_log.append("helm.template")
-        if self.template_result == "error":
-            raise HelmError("template falló")
+        self.template_calls.append(Path(values_file).name)
+        self.charts_seen.append(chart_path)
+        if _resultado(self.template_result, values_file) == "error":
+            raise HelmError("template falló", returncode=1, stderr="template falló")
 
-    def show_chart(self, chart_path: str) -> dict[str, str]:
+    def show_chart(self, chart_path: str) -> dict[str, str | None]:
         self.call_log.append("helm.show_chart")
-        return {"name": "open5gs-core-full", "version": "1.1.0"}
+        self.charts_seen.append(chart_path)
+        return dict(self.show_chart_result)
 
 
 class RecordingOrchestration:
@@ -339,6 +365,11 @@ def other_user(db_session: Session, seeded: Seeded) -> User:
 @pytest.fixture
 def admin_user(db_session: Session, seeded: Seeded) -> User:
     return make_user(db_session, ADMIN_EMAIL, role="admin")
+
+
+@pytest.fixture
+def admin_headers(client: TestClient, admin_user: User) -> dict[str, str]:
+    return login_headers(client, ADMIN_EMAIL)
 
 
 def build_payload(**overrides: Any) -> dict[str, Any]:

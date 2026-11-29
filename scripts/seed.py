@@ -1,9 +1,10 @@
-"""Seed: usuario estudiante, admin, flavor ``small`` y plantilla por defecto.
+"""Seed: usuario estudiante, admin, flavors ``small``/``medium`` y plantilla por defecto.
 
 Uso: ``uv run python -m scripts.seed`` (necesita ``.env`` con SEED_PASSWORD,
 SEED_ADMIN_PASSWORD y ``helm``).
-Idempotente. La plantilla solo se registra si ``helm lint`` Y ``helm template`` pasan
-con los values de ejemplo del contrato (``helm lint`` degrada los ``fail()`` a INFO).
+Idempotente. La plantilla se registra con ``TemplateService`` (el mismo camino que
+``POST /templates``): solo entra si ``helm lint`` Y ``helm template`` pasan con los values
+de ejemplo de los dos modos de exposición y su versión de contrato es compatible.
 """
 
 import sys
@@ -14,12 +15,20 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings, get_settings
 from app.core.security import hash_password
-from app.db.models import Flavor, Template, User
-from app.orchestration.helm_client import HelmClient, HelmError
+from app.db.models import Flavor, User
+from app.orchestration.helm_client import HelmClient
 from app.schemas.user import normalizar_email
+from app.services.errors import ApiError
+from app.services.templates import TemplateService
 
 DEFAULT_CHART = "open5gs-core-full-1.1.0.tgz"
-EXAMPLE_VALUES = "valores-prueba.yaml"
+DEFAULT_TEMPLATE_NAME = "open5gs-core-full"
+
+# Doc maestro §3.2: flavors como datos de seed (id, cpu, memory, max_pods).
+FLAVORS: tuple[tuple[str, str, str, int], ...] = (
+    ("small", "2", "4Gi", 15),
+    ("medium", "4", "8Gi", 20),
+)
 
 
 class SeedError(Exception):
@@ -41,39 +50,31 @@ def seed(session: Session, helm: HelmClient, settings: Settings) -> None:
     _asegurar_usuario(session, settings.SEED_EMAIL, settings.SEED_PASSWORD, "student")
     _asegurar_usuario(session, settings.SEED_ADMIN_EMAIL, settings.SEED_ADMIN_PASSWORD, "admin")
 
-    if session.get(Flavor, "small") is None:
-        session.add(Flavor(id="small", cpu="2", memory="4Gi", max_pods=15))
+    for fid, cpu, memory, max_pods in FLAVORS:
+        if session.get(Flavor, fid) is None:
+            session.add(Flavor(id=fid, cpu=cpu, memory=memory, max_pods=max_pods))
     session.commit()
 
-    charts = Path(settings.CHARTS_DIR)
-    chart = charts / DEFAULT_CHART
-    values = charts / EXAMPLE_VALUES
-    if not chart.is_file() or not values.is_file():
-        raise SeedError(f"Faltan {chart} o {values}")
-    try:
-        helm.lint(str(chart), str(values))
-        helm.template(str(chart), str(values))
-        meta = helm.show_chart(str(chart))
-    except HelmError as exc:
-        raise SeedError(f"La plantilla no pasó la validación y no se registró: {exc}") from exc
-
-    existe = session.scalar(
-        select(Template).where(
-            Template.name == meta["name"], Template.version == meta["version"]
-        )
+    chart = Path(settings.CHARTS_DIR) / DEFAULT_CHART
+    if not chart.is_file():
+        raise SeedError(f"Falta {chart}")
+    admin = session.scalar(
+        select(User).where(User.email == normalizar_email(settings.SEED_ADMIN_EMAIL))
     )
-    if existe is None:
-        session.add(
-            Template(
-                name=meta["name"],
-                version=meta["version"],
-                chart_path=str(chart),
-                description="Core 5G Open5GS completo (plantilla por defecto del MVP)",
-                cnf_list="amf,smf,upf,nrf,ausf,udm,udr,pcf,bsf,nssf,scp,mongodb",
-                is_active=True,
-            )
+    assert admin is not None
+
+    try:
+        TemplateService(session, helm, settings).register(
+            admin,
+            DEFAULT_TEMPLATE_NAME,
+            "Core 5G Open5GS completo (plantilla por defecto)",
+            "amf,smf,upf,nrf,ausf,udm,udr,pcf,bsf,nssf,scp,mongodb",
+            chart.read_bytes(),
         )
-        session.commit()
+    except ApiError as exc:
+        if exc.code == "TEMPLATE_VERSION_EXISTS":
+            return  # ya registrada: idempotente
+        raise SeedError(f"La plantilla no pasó la validación y no se registró: {exc}") from exc
 
 
 def main() -> None:

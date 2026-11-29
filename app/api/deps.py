@@ -13,6 +13,7 @@ from app.db.session import SessionLocal
 from app.orchestration.helm_client import HelmClient
 from app.orchestration.k8s_client import K8sClient
 from app.orchestration.service import OrchestrationService
+from app.services.templates import TemplateService
 from app.services.testbeds import TestbedService
 from app.services.users import UserService
 
@@ -86,6 +87,14 @@ def get_orchestration(
 ) -> OrchestrationService:
     # Las tareas abren su propia sesión (nunca reutilizan la del request).
     return OrchestrationService(k8s, helm, SessionLocal, settings)
+
+
+def get_template_service(
+    db: Session = Depends(get_db),
+    helm: HelmClient = Depends(get_helm),
+    settings: Settings = Depends(get_settings),
+) -> TemplateService:
+    return TemplateService(db, helm, settings)
 
 
 def get_testbed_service(

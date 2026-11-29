@@ -85,9 +85,17 @@ def test_helmclient_lint_template_argv(helm: HelmClient) -> None:
 
 
 def test_helmclient_show_chart(helm: HelmClient) -> None:
-    salida = "name: open5gs-core-full\nversion: 1.1.0\n"
+    salida = 'name: open5gs-core-full\nversion: 1.1.0\nannotations:\n  contract: "1.1"\n'
     with patch("subprocess.run", return_value=_proc(stdout=salida)):
-        assert helm.show_chart("x.tgz") == {"name": "open5gs-core-full", "version": "1.1.0"}
+        assert helm.show_chart("x.tgz") == {
+            "name": "open5gs-core-full", "version": "1.1.0", "contract": "1.1",
+        }
+
+
+def test_helmclient_show_chart_without_contract(helm: HelmClient) -> None:
+    salida = "name: otro\nversion: 0.1.0\n"
+    with patch("subprocess.run", return_value=_proc(stdout=salida)):
+        assert helm.show_chart("x.tgz")["contract"] is None
 
 
 def test_helmclient_utf8_stderr(helm: HelmClient) -> None:

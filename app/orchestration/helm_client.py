@@ -88,4 +88,11 @@ class HelmClient:
         proc = self._run(["show", "chart", str(chart_path)])
         self._check(proc, "show chart")
         data = yaml.safe_load(proc.stdout) or {}
-        return {"name": data.get("name"), "version": str(data.get("version"))}
+        annotations = data.get("annotations") or {}
+        contract = annotations.get("contract")
+        version = data.get("version")
+        return {
+            "name": data.get("name"),
+            "version": None if version is None else str(version),
+            "contract": None if contract is None else str(contract),
+        }

@@ -13,7 +13,9 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.models import Flavor, Template, Testbed, User
+from app.orchestration.endpoints import IPAllocator, IPPoolExhausted
 from app.orchestration.fsm import InvalidTransition, State, transition
+from app.orchestration.isolation import NGAP_PORT
 from app.orchestration.k8s_client import K8sClient, NamespaceNotFound
 from app.schemas.testbed import (
     ConnectionInfo,
@@ -48,10 +50,19 @@ def _es_admin(user: User) -> bool:
 class TestbedService:
     __test__ = False
 
-    def __init__(self, db: Session, k8s: K8sClient, settings: Settings) -> None:
+    def __init__(
+        self,
+        db: Session,
+        k8s: K8sClient,
+        settings: Settings,
+        ip_allocator: IPAllocator | None = None,
+    ) -> None:
         self._db = db
         self._k8s = k8s
         self._settings = settings
+        self._ips = ip_allocator or IPAllocator(
+            settings.EXTERNAL_IP_POOL, settings.NODE_IP, settings.EXPOSURE_MODE
+        )
 
     def create(self, user: User, payload: TestbedCreate) -> CreatedTestbed:
         db = self._db
@@ -64,6 +75,7 @@ class TestbedService:
 
         cfg = payload.network_config
         self._validar_ue_subnet(cfg)
+        self._validar_allowed_ran_cidr(cfg)
 
         # Cuota por usuario ANTES del conflicto de IP (spec F2 §5 #1): en hostport el índice
         # de external_ip ya limita a uno en todo el sistema y el código debe ser determinista.
@@ -87,17 +99,7 @@ class TestbedService:
         ):
             raise ApiError(409, "NAME_ALREADY_EXISTS", "Ya tienes un testbed con ese nombre")
 
-        external_ip = self._settings.NODE_IP
-        if db.scalar(
-            select(Testbed.id).where(
-                Testbed.external_ip == external_ip, Testbed.state != State.TERMINATED.value
-            )
-        ):
-            raise ApiError(
-                409,
-                "IP_POOL_CONFLICT",
-                "Ya existe un testbed activo en este nodo (el modo hostport admite uno)",
-            )
+        external_ip = self._asignar_ip()
 
         # Claves: las que faltan las genera el motor (módulo secrets, nunca random).
         completos: list[Subscriber] = []
@@ -129,14 +131,56 @@ class TestbedService:
         except IntegrityError as exc:
             db.rollback()
             if "external_ip" in str(exc.orig).lower():
-                raise ApiError(
-                    409, "IP_POOL_CONFLICT", "Ya existe un testbed activo en este nodo"
-                ) from exc
+                raise ApiError(409, "IP_POOL_CONFLICT", self._msg_conflicto_ip()) from exc
             raise ApiError(
                 409, "NAME_ALREADY_EXISTS", "Ya tienes un testbed con ese nombre"
             ) from exc
         db.refresh(tb)
         return CreatedTestbed(testbed=tb, subscribers=completos, generated=generated)
+
+    def _dedicated_ip(self) -> bool:
+        return self._settings.EXPOSURE_MODE == "dedicated-ip"
+
+    def _msg_conflicto_ip(self) -> str:
+        if self._dedicated_ip():
+            return "La IP externa asignada ya está en uso por otro testbed; reintenta"
+        return "Ya existe un testbed activo en este nodo (el modo hostport admite uno)"
+
+    def _asignar_ip(self) -> str:
+        """IP externa del testbed nuevo (IPAllocator); conflicto previsible → 409."""
+
+        try:
+            external_ip = self._ips.allocate(self._db)
+        except IPPoolExhausted as exc:
+            raise ApiError(
+                409,
+                "IP_POOL_EXHAUSTED",
+                "No quedan IPs externas libres para un testbed nuevo; "
+                "reintenta cuando se elimine alguno",
+            ) from exc
+        # En hostport la IP del nodo es única: si está ocupada, conflicto (el allocator
+        # no consume pool). En dedicated-ip el allocator ya excluye las ocupadas y una
+        # carrera residual la resuelve el índice UNIQUE en el INSERT (hasta el lock de F5).
+        if not self._dedicated_ip() and self._db.scalar(
+            select(Testbed.id).where(
+                Testbed.external_ip == external_ip, Testbed.state != State.TERMINATED.value
+            )
+        ):
+            raise ApiError(409, "IP_POOL_CONFLICT", self._msg_conflicto_ip())
+        return external_ip
+
+    def _validar_allowed_ran_cidr(self, cfg: NetworkConfig) -> None:
+        if cfg.allowed_ran_cidr is None:
+            return
+        net = ipaddress.ip_network(cfg.allowed_ran_cidr, strict=True)
+        for reservada in (self._settings.POD_CIDR, self._settings.SERVICE_CIDR):
+            if net.overlaps(ipaddress.ip_network(reservada)):
+                raise ApiError(
+                    422,
+                    "INVALID_NETWORK_CONFIG",
+                    f"allowed_ran_cidr {cfg.allowed_ran_cidr} se solapa con la red "
+                    f"reservada del clúster {reservada}",
+                )
 
     def _validar_ue_subnet(self, cfg: NetworkConfig) -> None:
         net = ipaddress.ip_network(cfg.ue_subnet, strict=True)
@@ -219,8 +263,11 @@ class TestbedService:
             )
         cfg = json.loads(tb.network_config)
         host = tb.external_ip or settings.NODE_IP
+        # dedicated-ip: NGAP en el puerto estándar por la IP dedicada; hostport: NodePort.
+        dedicated = settings.EXPOSURE_MODE == "dedicated-ip"
+        ngap_port = NGAP_PORT if dedicated else settings.NGAP_NODEPORT
         return ConnectionInfo(
-            amf_ngap=Endpoint(host=host, port=settings.NGAP_NODEPORT, protocol="SCTP"),
+            amf_ngap=Endpoint(host=host, port=ngap_port, protocol="SCTP"),
             upf_gtpu=Endpoint(host=host, port=2152, protocol="UDP"),
             plmn={"mcc": cfg["mcc"], "mnc": cfg["mnc"]},
             tac=cfg["tac"],

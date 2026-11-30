@@ -4,6 +4,7 @@ import json
 import logging
 from collections.abc import Callable
 
+from kubernetes.client import V1NetworkPolicy
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
@@ -11,6 +12,11 @@ from app.core.config import Settings
 from app.db.models import Flavor, Template, Testbed
 from app.orchestration.fsm import State, transition
 from app.orchestration.helm_client import HelmClient
+from app.orchestration.isolation import (
+    build_limit_range,
+    build_network_policies,
+    build_resource_quota,
+)
 from app.orchestration.k8s_client import K8sClient
 from app.orchestration.values_builder import build_values
 from app.schemas.testbed import NetworkConfig, Subscriber
@@ -75,6 +81,9 @@ class OrchestrationService:
                     ngap_nodeport=self._settings.NGAP_NODEPORT,
                     exposure_mode=self._settings.EXPOSURE_MODE,
                 )
+                quota = build_resource_quota(namespace, flavor)
+                limit_range = build_limit_range(namespace)
+                policies = self._network_policies(namespace, cfg)
                 self._k8s.create_namespace(
                     namespace,
                     {
@@ -83,6 +92,11 @@ class OrchestrationService:
                         "owner-id": str(tb.user_id),
                     },
                 )
+                # Aislamiento ANTES de helm: la quota debe existir antes de crear pods.
+                self._k8s.apply_resource_quota(namespace, quota)
+                self._k8s.apply_limit_range(namespace, limit_range)
+                if policies:
+                    self._k8s.apply_network_policies(namespace, policies)
                 self._helm.install(release, template.chart_path, namespace, values)
                 self._verify_pods(namespace)
             except Exception as exc:
@@ -94,6 +108,23 @@ class OrchestrationService:
             transition(db, testbed_id, State.CREATING, State.ACTIVE)
         finally:
             db.close()
+
+    def _network_policies(self, namespace: str, cfg: NetworkConfig) -> list[V1NetworkPolicy]:
+        """NP-1…NP-5 solo en ``dedicated-ip``.
+
+        En ``hostport`` no se aplican: la RAN del MVP está en ``POD_CIDR`` (NP-5 cortaría
+        la bajada GTP-U) y el NodePort del NGAP no preserva el origen (NP-4 no filtraría).
+        """
+
+        if self._settings.EXPOSURE_MODE != "dedicated-ip":
+            return []
+        return build_network_policies(
+            namespace,
+            allowed_ran_cidr=cfg.allowed_ran_cidr or self._settings.RAN_DEFAULT_CIDR,
+            pod_cidr=self._settings.POD_CIDR,
+            service_cidr=self._settings.SERVICE_CIDR,
+            node_ip=self._settings.NODE_IP,
+        )
 
     def _verify_pods(self, namespace: str) -> None:
         pods = self._k8s.get_pods_status(namespace)

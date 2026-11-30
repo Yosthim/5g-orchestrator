@@ -7,9 +7,10 @@ from sqlalchemy.orm import Session
 
 from app.db.models import Testbed
 from app.orchestration.fsm import State
+from app.orchestration.isolation import build_network_policies
 from app.orchestration.service import OrchestrationService
 from app.schemas.testbed import Subscriber
-from tests.conftest import FakeHelmClient, FakeK8sClient, Seeded
+from tests.conftest import RAN_DEFAULT, FakeHelmClient, FakeK8sClient, Seeded
 
 K, OPC = "465B5CE8B199B49FAA5F0A2EE238A6BC", "E8ED289DEBA952E4283B54E88E6183CA"
 SUBS = [Subscriber(imsi="999700000000001", k=K, opc=OPC)]
@@ -45,7 +46,10 @@ def test_deploy_happy_path_active(
 
     row = _estado(db_session)
     assert row.state == "ACTIVE" and row.state_reason is None
-    assert call_log == ["create_namespace", "helm.install", "get_pods_status"]
+    assert call_log == [
+        "create_namespace", "apply_resource_quota", "apply_limit_range",
+        "helm.install", "get_pods_status",
+    ]
     assert fake_k8s.namespaces["tb-1-aaaa"] == {
         "managed-by": "5g-orchestrator", "testbed-id": "tb-id-1", "owner-id": str(tb.user_id),
     }
@@ -240,3 +244,132 @@ def test_delete_failure_goes_error(
 
     row = _estado(db_session)
     assert row.state == "ERROR" and row.state_reason
+
+
+# ---------------------------------------------------------------- F4: aislamiento
+
+
+@pytest.fixture
+def tb_dedicated(db_session: Session, seeded: Seeded) -> Testbed:
+    return _tb_dedicated(db_session, seeded, CFG)
+
+
+def _tb_dedicated(db: Session, seeded: Seeded, cfg: dict) -> Testbed:
+    row = Testbed(
+        id="tb-id-1", user_id=seeded.user.id, template_id=seeded.template.id,
+        flavor_id="small", name="uno", namespace="tb-1-aaaa", helm_release="core",
+        state=State.PENDING.value, network_config=json.dumps(cfg),
+        external_ip="192.168.10.60",
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def _np4_cidr(fake_k8s: FakeK8sClient) -> str:
+    (np4,) = [p for p in fake_k8s.netpols["tb-1-aaaa"] if p.metadata.name == "allow-external-ran"]
+    return np4.spec.ingress[0]._from[0].ip_block.cidr
+
+
+def test_deploy_order_isolation_before_helm(
+    orchestration_dedicated: OrchestrationService, db_session: Session,
+    tb_dedicated: Testbed, call_log: list[str],
+) -> None:
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    assert _estado(db_session).state == "ACTIVE"
+    assert call_log[:5] == [
+        "create_namespace", "apply_resource_quota", "apply_limit_range",
+        "apply_network_policies", "helm.install",
+    ]
+
+
+def test_deploy_hostport_quota_without_netpols(
+    orchestration: OrchestrationService, db_session: Session, tb: Testbed,
+    fake_k8s: FakeK8sClient, call_log: list[str],
+) -> None:
+    """hostport: quota + limitrange sí, NetworkPolicies no (decisión A-5)."""
+
+    orchestration.deploy_testbed("tb-id-1", SUBS)
+
+    assert _estado(db_session).state == "ACTIVE"
+    assert "apply_network_policies" not in call_log and fake_k8s.netpols == {}
+    assert fake_k8s.quotas["tb-1-aaaa"].metadata.name == "testbed-quota"
+    assert fake_k8s.limit_ranges["tb-1-aaaa"].metadata.name == "testbed-limits"
+    assert call_log.index("apply_limit_range") < call_log.index("helm.install")
+
+
+def test_deploy_quota_from_selected_flavor(
+    orchestration_dedicated: OrchestrationService, tb_dedicated: Testbed,
+    fake_k8s: FakeK8sClient,
+) -> None:
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    hard = fake_k8s.quotas["tb-1-aaaa"].spec.hard
+    assert (hard["limits.cpu"], hard["limits.memory"], hard["pods"]) == ("2", "4Gi", "15")
+
+
+@pytest.mark.parametrize(
+    "paso", ["apply_resource_quota", "apply_limit_range", "apply_network_policies"]
+)
+def test_deploy_isolation_failure_no_helm(
+    orchestration_dedicated: OrchestrationService, db_session: Session,
+    tb_dedicated: Testbed, fake_k8s: FakeK8sClient, call_log: list[str], paso: str,
+) -> None:
+    fake_k8s.fail_on = {paso}
+
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    row = _estado(db_session)
+    assert row.state == "ERROR"
+    assert row.state_reason.startswith("ApiException")
+    assert "helm.install" not in call_log
+    assert call_log[-2:] == ["helm.uninstall", "delete_namespace"]  # rollback
+    assert "tb-1-aaaa" not in fake_k8s.namespaces
+
+
+def test_netpol_default_cidr_when_absent(
+    orchestration_dedicated: OrchestrationService, tb_dedicated: Testbed,
+    fake_k8s: FakeK8sClient,
+) -> None:
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    assert _np4_cidr(fake_k8s) == RAN_DEFAULT
+
+
+def test_netpol_uses_testbed_cidr(
+    orchestration_dedicated: OrchestrationService, db_session: Session, seeded: Seeded,
+    fake_k8s: FakeK8sClient,
+) -> None:
+    _tb_dedicated(db_session, seeded, {**CFG, "allowed_ran_cidr": "10.99.0.8/29"})
+
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    assert _np4_cidr(fake_k8s) == "10.99.0.8/29"
+
+
+def test_deploy_netpols_match_builder(
+    orchestration_dedicated: OrchestrationService, tb_dedicated: Testbed,
+    fake_k8s: FakeK8sClient,
+) -> None:
+    """El servicio pasa a ``build_network_policies`` los parámetros de Settings."""
+
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    esperado = build_network_policies(
+        "tb-1-aaaa", RAN_DEFAULT, "10.42.0.0/16", "10.43.0.0/16", "10.0.2.15"
+    )
+    assert [p.to_dict() for p in fake_k8s.netpols["tb-1-aaaa"]] == [
+        p.to_dict() for p in esperado
+    ]
+
+
+def test_deploy_dedicated_values_use_assigned_ip(
+    orchestration_dedicated: OrchestrationService, tb_dedicated: Testbed,
+    fake_helm: FakeHelmClient,
+) -> None:
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    assert fake_helm.last_values["global"]["exposure"] == {
+        "mode": "dedicated-ip", "address": "192.168.10.60",
+    }

@@ -54,7 +54,7 @@ def _validation_handler(request: Request, exc: RequestValidationError) -> JSONRe
 def create_app() -> FastAPI:
     """Construye la instancia FastAPI."""
 
-    app = FastAPI(title="5G Orchestrator", version="0.3.0")
+    app = FastAPI(title="5G Orchestrator", version="0.4.0")
     app.add_exception_handler(HTTPException, _error_handler)
     app.add_exception_handler(ApiError, _api_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_handler)

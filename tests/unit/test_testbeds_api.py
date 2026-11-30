@@ -15,6 +15,7 @@ from app.schemas.testbed import PodStatus, ServiceInfo, ServicePort
 from tests.conftest import (
     ADMIN_EMAIL,
     OTHER_EMAIL,
+    SEED_EMAIL,
     FakeHelmClient,
     FakeK8sClient,
     RecordingOrchestration,
@@ -587,3 +588,112 @@ def test_list_all_admin(
 
     assert {t["name"] for t in todos} == {"uno", "dos", "tres"}
     assert [t["name"] for t in propios] == ["tres"]
+
+
+# ================================================================ F4 — dedicated-ip
+
+
+@pytest.fixture
+def ded_headers(dedicated_client: TestClient, seeded: Seeded) -> dict[str, str]:
+    return login_headers(dedicated_client, SEED_EMAIL)
+
+
+def test_post_dedicated_assigns_pool_ip_and_deploys(
+    dedicated_client: TestClient, ded_headers: dict[str, str], db_session: Session,
+    fake_helm: FakeHelmClient,
+) -> None:
+    resp = dedicated_client.post("/testbeds", json=build_payload(), headers=ded_headers)
+
+    assert resp.status_code == 202
+    tb = db_session.get(Testbed, resp.json()["id"])
+    assert (tb.external_ip, tb.state) == ("192.168.10.60", "ACTIVE")
+    assert fake_helm.last_values["global"]["exposure"] == {
+        "mode": "dedicated-ip", "address": "192.168.10.60",
+    }
+
+
+def test_two_users_two_testbeds_concurrent_rows(
+    dedicated_client: TestClient, ded_headers: dict[str, str], db_session: Session,
+    other_user: User,
+) -> None:
+    otros = login_headers(dedicated_client, OTHER_EMAIL)
+
+    r1 = dedicated_client.post("/testbeds", json=build_payload(), headers=ded_headers)
+    r2 = dedicated_client.post("/testbeds", json=build_payload(), headers=otros)
+
+    assert (r1.status_code, r2.status_code) == (202, 202)
+    db_session.expire_all()
+    filas = [db_session.get(Testbed, r.json()["id"]) for r in (r1, r2)]
+    assert [f.external_ip for f in filas] == ["192.168.10.60", "192.168.10.61"]
+    assert all(f.state == "ACTIVE" for f in filas)
+
+
+def test_ipallocator_exhausted_409_via_api(
+    dedicated_client: TestClient, ded_headers: dict[str, str], db_session: Session,
+    seeded: Seeded, other_user: User, fake_k8s: FakeK8sClient,
+) -> None:
+    for i, ip in enumerate(["192.168.10.60", "192.168.10.61", "192.168.10.62"]):
+        _insertar(db_session, seeded, "ACTIVE", name=f"o{i}", ip=ip, user_id=other_user.id)
+    antes = db_session.query(Testbed).count()
+
+    resp = dedicated_client.post("/testbeds", json=build_payload(), headers=ded_headers)
+
+    assert resp.status_code == 409 and resp.json()["code"] == "IP_POOL_EXHAUSTED"
+    assert db_session.query(Testbed).count() == antes
+    assert fake_k8s.call_log == []  # no se creó nada en el clúster
+
+
+def test_terminated_ip_is_reused_via_api(
+    dedicated_client: TestClient, ded_headers: dict[str, str], db_session: Session,
+    seeded: Seeded, other_user: User,
+) -> None:
+    _insertar(db_session, seeded, "TERMINATED", name="viejo", ip="192.168.10.60",
+              user_id=other_user.id)
+
+    resp = dedicated_client.post("/testbeds", json=build_payload(), headers=ded_headers)
+
+    assert db_session.get(Testbed, resp.json()["id"]).external_ip == "192.168.10.60"
+
+
+def test_post_pool_race_409(
+    dedicated_client: TestClient, ded_headers: dict[str, str], db_session: Session,
+    seeded: Seeded, other_user: User, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Otro POST ganó la IP entre allocate() y el INSERT: el índice UNIQUE la defiende."""
+
+    _insertar(db_session, seeded, "CREATING", name="ganador", ip="192.168.10.60",
+              user_id=other_user.id)
+    monkeypatch.setattr(
+        "app.orchestration.endpoints.IPAllocator.allocate", lambda self, db: "192.168.10.60"
+    )
+
+    resp = dedicated_client.post("/testbeds", json=build_payload(), headers=ded_headers)
+
+    assert resp.status_code == 409 and resp.json()["code"] == "IP_POOL_CONFLICT"
+    assert db_session.query(Testbed).filter_by(user_id=seeded.user.id).count() == 0
+
+
+def test_conninfo_dedicated_ip(
+    dedicated_client: TestClient, ded_headers: dict[str, str], db_session: Session,
+    seeded: Seeded,
+) -> None:
+    tb = _insertar(db_session, seeded, "ACTIVE", ip="192.168.10.61")
+
+    body = dedicated_client.get(f"/testbeds/{tb.id}/connection-info", headers=ded_headers).json()
+
+    assert body["amf_ngap"] == {"host": "192.168.10.61", "port": 38412, "protocol": "SCTP"}
+    assert body["upf_gtpu"] == {"host": "192.168.10.61", "port": 2152, "protocol": "UDP"}
+
+
+def test_dedicated_allowed_cidr_reaches_np4(
+    dedicated_client: TestClient, ded_headers: dict[str, str], fake_k8s: FakeK8sClient,
+) -> None:
+    body = build_payload()
+    body["network_config"]["allowed_ran_cidr"] = "10.99.0.16/28"
+
+    resp = dedicated_client.post("/testbeds", json=body, headers=ded_headers)
+
+    (pols,) = fake_k8s.netpols.values()
+    np4 = next(p for p in pols if p.metadata.name == "allow-external-ran")
+    assert resp.status_code == 202
+    assert np4.spec.ingress[0]._from[0].ip_block.cidr == "10.99.0.16/28"

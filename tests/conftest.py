@@ -58,7 +58,8 @@ class FakeK8sClient:
 
     ``call_log`` registra el orden de llamadas; ``fail_on`` marca métodos que lanzan
     ``ApiException(500)``. Al crear un namespace se copian ``default_pods`` a
-    ``pods_by_ns`` (el nombre del namespace es aleatorio).
+    ``pods_by_ns`` (el nombre del namespace es aleatorio). Desde F4 guarda los objetos
+    de aislamiento recibidos en ``quotas``, ``limit_ranges`` y ``netpols`` por namespace.
     """
 
     def __init__(self, call_log: list[str] | None = None) -> None:
@@ -68,6 +69,9 @@ class FakeK8sClient:
         self.pods_by_ns: dict[str, list[PodStatus]] = {}
         self.services_by_ns: dict[str, list[ServiceInfo]] = {}
         self.default_pods: list[PodStatus] = default_pods()
+        self.quotas: dict[str, Any] = {}
+        self.limit_ranges: dict[str, Any] = {}
+        self.netpols: dict[str, list[Any]] = {}
 
     def _call(self, name: str) -> None:
         self.call_log.append(name)
@@ -87,6 +91,18 @@ class FakeK8sClient:
         self._call("delete_namespace")
         self.namespaces.pop(name, None)
         self.pods_by_ns.pop(name, None)
+
+    def apply_resource_quota(self, ns: str, quota: Any) -> None:
+        self._call("apply_resource_quota")
+        self.quotas[ns] = quota
+
+    def apply_limit_range(self, ns: str, lr: Any) -> None:
+        self._call("apply_limit_range")
+        self.limit_ranges[ns] = lr
+
+    def apply_network_policies(self, ns: str, policies: list[Any]) -> None:
+        self._call("apply_network_policies")
+        self.netpols[ns] = list(policies)
 
     def namespace_exists(self, name: str) -> bool:
         self._call("namespace_exists")
@@ -207,6 +223,24 @@ def settings() -> Settings:
     )
 
 
+DEDICATED_POOL = "192.168.10.60-192.168.10.62"
+RAN_DEFAULT = "10.99.0.0/24"
+
+
+@pytest.fixture
+def settings_dedicated() -> Settings:
+    """Settings en modo ``dedicated-ip`` con un pool de tres IPs (.60–.62)."""
+
+    return Settings(
+        JWT_SECRET="secreto-de-pruebas-no-usar-en-produccion",
+        NODE_IP="10.0.2.15",
+        KUBECONFIG_PATH="/tmp/kubeconfig-prueba",
+        EXPOSURE_MODE="dedicated-ip",
+        EXTERNAL_IP_POOL=DEDICATED_POOL,
+        RAN_DEFAULT_CIDR=RAN_DEFAULT,
+    )
+
+
 @pytest.fixture
 def session_factory() -> Iterator[sessionmaker[Session]]:
     engine = create_engine(
@@ -300,6 +334,34 @@ def client(
     """``TestClient`` con orquestación REAL sobre fakes (la tarea corre al cerrar la request)."""
 
     with _build_client(session_factory, settings, fake_k8s, fake_helm, orchestration) as c:
+        yield c
+
+
+@pytest.fixture
+def orchestration_dedicated(
+    fake_k8s: FakeK8sClient,
+    fake_helm: FakeHelmClient,
+    session_factory: sessionmaker[Session],
+    settings_dedicated: Settings,
+) -> OrchestrationService:
+    return OrchestrationService(  # type: ignore[arg-type]
+        fake_k8s, fake_helm, session_factory, settings_dedicated
+    )
+
+
+@pytest.fixture
+def dedicated_client(
+    session_factory: sessionmaker[Session],
+    settings_dedicated: Settings,
+    fake_k8s: FakeK8sClient,
+    fake_helm: FakeHelmClient,
+    orchestration_dedicated: OrchestrationService,
+) -> Iterator[TestClient]:
+    """``TestClient`` en modo ``dedicated-ip`` con orquestación real sobre fakes."""
+
+    with _build_client(
+        session_factory, settings_dedicated, fake_k8s, fake_helm, orchestration_dedicated
+    ) as c:
         yield c
 
 

@@ -113,3 +113,55 @@ def test_k8s_get_services_headless_and_nodeport(k8s: K8sClient, api: MagicMock) 
 
 def test_k8s_client_construction_does_not_need_kubeconfig() -> None:
     assert K8sClient("/no/existe").ping() is False
+
+
+# ---------------------------------------------------------------- F4: aislamiento
+
+
+@pytest.fixture
+def net_api(k8s: K8sClient) -> MagicMock:
+    api = MagicMock()
+    k8s._networking = api
+    return api
+
+
+def _obj(name: str) -> SimpleNamespace:
+    return SimpleNamespace(metadata=SimpleNamespace(name=name))
+
+
+def test_k8s_apply_quota_and_limitrange_create(k8s: K8sClient, api: MagicMock) -> None:
+    quota, lr = _obj("testbed-quota"), _obj("testbed-limits")
+
+    k8s.apply_resource_quota("ns1", quota)
+    k8s.apply_limit_range("ns1", lr)
+
+    assert api.create_namespaced_resource_quota.call_args.args == ("ns1", quota)
+    assert api.create_namespaced_limit_range.call_args.args == ("ns1", lr)
+    api.replace_namespaced_resource_quota.assert_not_called()
+
+
+def test_k8s_apply_quota_already_exists_replaces(k8s: K8sClient, api: MagicMock) -> None:
+    quota = _obj("testbed-quota")
+    api.create_namespaced_resource_quota.side_effect = ApiException(status=409)
+
+    k8s.apply_resource_quota("ns1", quota)
+
+    assert api.replace_namespaced_resource_quota.call_args.args == ("testbed-quota", "ns1", quota)
+
+
+def test_k8s_apply_limitrange_other_error_propagates(k8s: K8sClient, api: MagicMock) -> None:
+    api.create_namespaced_limit_range.side_effect = ApiException(status=403)
+
+    with pytest.raises(ApiException):
+        k8s.apply_limit_range("ns1", _obj("testbed-limits"))
+    api.replace_namespaced_limit_range.assert_not_called()
+
+
+def test_k8s_apply_network_policies_each_idempotent(k8s: K8sClient, net_api: MagicMock) -> None:
+    pols = [_obj("default-deny"), _obj("allow-dns")]
+    net_api.create_namespaced_network_policy.side_effect = [None, ApiException(status=409)]
+
+    k8s.apply_network_policies("ns1", pols)
+
+    assert net_api.create_namespaced_network_policy.call_count == 2
+    assert net_api.replace_namespaced_network_policy.call_args.args == ("allow-dns", "ns1", pols[1])

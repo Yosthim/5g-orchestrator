@@ -1,4 +1,4 @@
-"""ValuesBuilder: función pura, dict exacto del contrato v1.0."""
+"""ValuesBuilder: función pura, dict exacto del contrato v1.1 (values = v1.0)."""
 
 import shutil
 import subprocess
@@ -58,10 +58,34 @@ def test_values_builder_slice_without_sd() -> None:
     assert values["global"]["slices"] == [{"sst": 1}]
 
 
-def test_values_builder_dedicated_ip_has_no_nodeport() -> None:
+def test_values_builder_golden_dedicated_ip() -> None:
     values = build_values(_TEMPLATE, _FLAVOR, _cfg(), "192.168.1.60", 30412, "dedicated-ip")
 
-    assert values["global"]["exposure"] == {"mode": "dedicated-ip", "address": "192.168.1.60"}
+    assert values == {
+        "global": {
+            "plmn": {"mcc": "999", "mnc": "70"},
+            "tac": 1,
+            "slices": [{"sst": 1, "sd": "000001"}, {"sst": 1}],
+            "dnn": "internet",
+            "ueSubnet": "10.45.0.0/16",
+            "exposure": {"mode": "dedicated-ip", "address": "192.168.1.60"},
+        },
+        "subscribers": [
+            {"imsi": "999700000000001", "k": K1, "opc": OPC1},
+            {"imsi": "999700000000002", "k": K2, "opc": OPC2},
+        ],
+    }
+    assert "ngapNodePort" not in values["global"]["exposure"]
+
+
+def test_values_builder_ignores_allowed_ran_cidr() -> None:
+    """``allowed_ran_cidr`` es del motor (NP-4), no del contrato de la plantilla."""
+
+    cfg = _cfg().model_copy(update={"allowed_ran_cidr": "10.99.0.0/24"})
+
+    values = build_values(_TEMPLATE, _FLAVOR, cfg, "192.168.1.60", 30412, "dedicated-ip")
+
+    assert "10.99.0.0/24" not in str(values)
 
 
 @pytest.mark.integration

@@ -7,9 +7,13 @@ el clúster vive en ``app/orchestration/``; ningún otro paquete importa
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
 from app.schemas.testbed import PodStatus, ServiceInfo, ServicePort
+
+if TYPE_CHECKING:
+    from kubernetes.client import V1LimitRange, V1NetworkPolicy, V1ResourceQuota
 
 _PING_TIMEOUT_S = 3
 _REQUEST_TIMEOUT_S = 30
@@ -25,6 +29,7 @@ class K8sClient:
     def __init__(self, kubeconfig_path: str) -> None:
         self._kubeconfig_path = kubeconfig_path
         self._core: Any = None
+        self._networking: Any = None
 
     def _core_api(self) -> Any:
         """``CoreV1Api`` creada en lazy: construir el cliente no debe fallar sin kubeconfig."""
@@ -35,6 +40,52 @@ class K8sClient:
             api_client = config.new_client_from_config(config_file=self._kubeconfig_path)
             self._core = client.CoreV1Api(api_client)
         return self._core
+
+    def _networking_api(self) -> Any:
+        """``NetworkingV1Api`` creada en lazy (mismo kubeconfig que ``_core_api``)."""
+
+        if self._networking is None:
+            from kubernetes import client, config
+
+            api_client = config.new_client_from_config(config_file=self._kubeconfig_path)
+            self._networking = client.NetworkingV1Api(api_client)
+        return self._networking
+
+    @staticmethod
+    def _create_or_replace(
+        create: Callable[..., Any], replace: Callable[..., Any], ns: str, body: Any
+    ) -> None:
+        """Idempotente: ``create``; ante 409 AlreadyExists, ``replace`` por nombre."""
+
+        from kubernetes.client.rest import ApiException
+
+        try:
+            create(ns, body, _request_timeout=_REQUEST_TIMEOUT_S)
+        except ApiException as exc:
+            if exc.status != 409:
+                raise
+            replace(body.metadata.name, ns, body, _request_timeout=_REQUEST_TIMEOUT_S)
+
+    def apply_resource_quota(self, ns: str, quota: V1ResourceQuota) -> None:
+        core = self._core_api()
+        self._create_or_replace(
+            core.create_namespaced_resource_quota, core.replace_namespaced_resource_quota,
+            ns, quota,
+        )
+
+    def apply_limit_range(self, ns: str, lr: V1LimitRange) -> None:
+        core = self._core_api()
+        self._create_or_replace(
+            core.create_namespaced_limit_range, core.replace_namespaced_limit_range, ns, lr
+        )
+
+    def apply_network_policies(self, ns: str, policies: list[V1NetworkPolicy]) -> None:
+        net = self._networking_api()
+        for policy in policies:
+            self._create_or_replace(
+                net.create_namespaced_network_policy, net.replace_namespaced_network_policy,
+                ns, policy,
+            )
 
     def ping(self) -> bool:
         """Consulta ``/version``; ``True`` si responde, ``False`` ante cualquier fallo."""

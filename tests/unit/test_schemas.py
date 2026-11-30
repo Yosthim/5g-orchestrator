@@ -134,3 +134,44 @@ def test_schema_sst_range_422(
     recording_client: TestClient, rec_auth_headers: dict[str, str]
 ) -> None:
     _assert_422(_post(recording_client, rec_auth_headers, _con_cfg(slices=[{"sst": 0}])))
+
+
+# ------------------------------------------------------------- F4: allowed_ran_cidr
+
+
+@pytest.mark.parametrize("cidr", ["no-es-cidr", "192.168.1.0", "fd00::/64", "300.1.1.0/24"])
+def test_schema_bad_allowed_cidr_422(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], cidr: str
+) -> None:
+    _assert_422(_post(recording_client, rec_auth_headers, _con_cfg(allowed_ran_cidr=cidr)))
+
+
+def test_schema_allowed_cidr_host_bits_422(
+    recording_client: TestClient, rec_auth_headers: dict[str, str]
+) -> None:
+    body = _con_cfg(allowed_ran_cidr="192.168.1.5/24")
+
+    _assert_422(_post(recording_client, rec_auth_headers, body))
+
+
+@pytest.mark.parametrize(
+    "cidr", ["10.42.1.0/24", "10.43.0.0/16", "10.0.0.0/8", "0.0.0.0/0"]
+)
+def test_schema_allowed_cidr_overlaps_cluster_422(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], recorder: Any, cidr: str
+) -> None:
+    resp = _post(recording_client, rec_auth_headers, _con_cfg(allowed_ran_cidr=cidr))
+
+    _assert_422(resp, "INVALID_NETWORK_CONFIG")
+    assert recorder.deploys == []
+
+
+def test_schema_allowed_cidr_valid_is_echoed(
+    recording_client: TestClient, rec_auth_headers: dict[str, str]
+) -> None:
+    resp = _post(recording_client, rec_auth_headers, _con_cfg(allowed_ran_cidr="10.99.0.0/24"))
+    assert resp.status_code == 202
+
+    detail = recording_client.get(f"/testbeds/{resp.json()['id']}", headers=rec_auth_headers)
+
+    assert detail.json()["network_config"]["allowed_ran_cidr"] == "10.99.0.0/24"

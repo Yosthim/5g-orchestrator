@@ -40,6 +40,9 @@ class NetworkConfig(BaseModel):
     dnn: str = Field(pattern=r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,61}[A-Za-z0-9])?$")
     ue_subnet: str
     subscribers: list[Subscriber] = Field(min_length=1, max_length=10)
+    # CIDR origen permitido para NGAP/GTP-U (NP-4). Si falta: RAN_DEFAULT_CIDR del motor.
+    # El solape con POD_CIDR/SERVICE_CIDR lo valida TestbedService (depende de Settings).
+    allowed_ran_cidr: str | None = None
 
     @model_validator(mode="after")
     def _validar(self) -> "NetworkConfig":
@@ -58,7 +61,22 @@ class NetworkConfig(BaseModel):
             raise ValueError(f"ue_subnet inválida: {exc}") from exc
         if net.version != 4:
             raise ValueError("ue_subnet debe ser IPv4")
+        if self.allowed_ran_cidr is not None:
+            _validar_cidr("allowed_ran_cidr", self.allowed_ran_cidr, "192.168.1.0/24")
         return self
+
+
+def _validar_cidr(campo: str, valor: str, ejemplo: str) -> None:
+    """CIDR IPv4 con prefijo explícito y como dirección de red (bits de host a 0)."""
+
+    if "/" not in valor:
+        raise ValueError(f"{campo} debe ser un CIDR con prefijo (p. ej. {ejemplo})")
+    try:
+        net = ipaddress.ip_network(valor, strict=True)
+    except ValueError as exc:
+        raise ValueError(f"{campo} inválido: {exc}") from exc
+    if net.version != 4:
+        raise ValueError(f"{campo} debe ser IPv4")
 
 
 class TestbedCreate(BaseModel):

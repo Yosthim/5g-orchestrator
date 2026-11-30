@@ -5,6 +5,8 @@ que está por encima se ejerce real. DB: SQLite in-memory por test.
 """
 
 import os
+import threading
+from decimal import Decimal
 
 # ``Settings`` exige estas variables y ``app.db.session`` la instancia al importarse;
 # deben existir ANTES de importar ``app`` (CI no tiene .env).
@@ -27,9 +29,9 @@ from app.api.deps import get_db, get_helm, get_k8s, get_orchestration  # noqa: E
 from app.core.config import Settings, get_settings  # noqa: E402
 from app.core.security import hash_password  # noqa: E402
 from app.db.models import Base, Flavor, Template, Testbed, User  # noqa: E402
-from app.main import create_app  # noqa: E402
+from app.main import create_app, startup_sequence  # noqa: E402
 from app.orchestration.helm_client import HelmError  # noqa: E402
-from app.orchestration.k8s_client import NamespaceNotFound  # noqa: E402
+from app.orchestration.k8s_client import ClusterUnavailable, NamespaceNotFound  # noqa: E402
 from app.orchestration.service import OrchestrationService  # noqa: E402
 from app.schemas.testbed import PodStatus, ServiceInfo, Subscriber  # noqa: E402
 
@@ -60,6 +62,11 @@ class FakeK8sClient:
     ``ApiException(500)``. Al crear un namespace se copian ``default_pods`` a
     ``pods_by_ns`` (el nombre del namespace es aleatorio). Desde F4 guarda los objetos
     de aislamiento recibidos en ``quotas``, ``limit_ranges`` y ``netpols`` por namespace.
+
+    F5: ``allocatable`` (cpu, bytes) del clúster — grande por defecto para no interferir;
+    ``unreachable``
+    simula el túnel caído (``ping`` False y lecturas → ``ClusterUnavailable``);
+    ``lb_without_ip_by_ns`` alimenta el diagnóstico de Services LoadBalancer sin IP.
     """
 
     def __init__(self, call_log: list[str] | None = None) -> None:
@@ -72,15 +79,31 @@ class FakeK8sClient:
         self.quotas: dict[str, Any] = {}
         self.limit_ranges: dict[str, Any] = {}
         self.netpols: dict[str, list[Any]] = {}
+        self.allocatable: tuple[Decimal, int] = (Decimal(64), 256 * 2**30)
+        self.unreachable = False
+        self.lb_without_ip_by_ns: dict[str, list[str]] = {}
 
     def _call(self, name: str) -> None:
         self.call_log.append(name)
         if name in self.fail_on:
             raise ApiException(status=500, reason=f"fallo simulado en {name}")
 
+    def _lectura(self, name: str) -> None:
+        self._call(name)
+        if self.unreachable:
+            raise ClusterUnavailable(f"clúster inalcanzable (simulado) en {name}")
+
     def ping(self) -> bool:
         self.call_log.append("ping")
-        return "ping" not in self.fail_on
+        return "ping" not in self.fail_on and not self.unreachable
+
+    def get_cluster_allocatable(self) -> tuple[Decimal, int]:
+        self._lectura("get_cluster_allocatable")
+        return self.allocatable
+
+    def get_services_without_external_ip(self, namespace: str) -> list[str]:
+        self._lectura("get_services_without_external_ip")
+        return list(self.lb_without_ip_by_ns.get(namespace, []))
 
     def create_namespace(self, name: str, labels: dict[str, str]) -> None:
         self._call("create_namespace")
@@ -105,17 +128,17 @@ class FakeK8sClient:
         self.netpols[ns] = list(policies)
 
     def namespace_exists(self, name: str) -> bool:
-        self._call("namespace_exists")
+        self._lectura("namespace_exists")
         return name in self.namespaces
 
     def get_pods_status(self, namespace: str) -> list[PodStatus]:
-        self._call("get_pods_status")
+        self._lectura("get_pods_status")
         if namespace not in self.namespaces and namespace not in self.pods_by_ns:
             raise NamespaceNotFound(namespace)
         return list(self.pods_by_ns.get(namespace, []))
 
     def get_services(self, namespace: str) -> list[ServiceInfo]:
-        self._call("get_services")
+        self._lectura("get_services")
         if namespace not in self.namespaces and namespace not in self.services_by_ns:
             raise NamespaceNotFound(namespace)
         return list(self.services_by_ns.get(namespace, []))
@@ -136,6 +159,10 @@ class FakeHelmClient:
     ``lint_result``/``template_result`` aceptan un resultado global o uno por archivo de
     values (clave = nombre del archivo). ``lint_calls``/``template_calls`` registran el
     nombre del archivo de values de cada llamada y ``charts_seen`` la ruta del chart.
+
+    F5: ``status_by_ns`` fija lo que devuelve ``status`` (por defecto ``"deployed"`` si
+    hubo install en ese namespace, ``None`` si no); ``install_gate`` (Event) bloquea
+    ``install`` hasta que se libere y ``install_started`` avisa de que empezó.
     """
 
     def __init__(self, call_log: list[str] | None = None) -> None:
@@ -153,6 +180,10 @@ class FakeHelmClient:
         self.last_release: str | None = None
         self.last_namespace: str | None = None
         self.last_chart: str | None = None
+        self.installed: set[str] = set()
+        self.status_by_ns: dict[str, str | None] = {}
+        self.install_gate: threading.Event | None = None
+        self.install_started = threading.Event()
 
     def install(
         self, release: str, chart_path: str, namespace: str, values: dict[str, Any]
@@ -160,6 +191,10 @@ class FakeHelmClient:
         self.call_log.append("helm.install")
         self.last_release, self.last_chart = release, chart_path
         self.last_namespace, self.last_values = namespace, values
+        self.install_started.set()
+        if self.install_gate is not None:
+            assert self.install_gate.wait(timeout=10), "install_gate nunca se liberó"
+        self.installed.add(namespace)
         if self.install_result == "timeout":
             raise HelmError("timed out waiting for the condition")
         if self.install_result == "error":
@@ -167,6 +202,13 @@ class FakeHelmClient:
 
     def uninstall(self, release: str, namespace: str) -> None:
         self.call_log.append("helm.uninstall")
+        self.installed.discard(namespace)
+
+    def status(self, release: str, namespace: str) -> str | None:
+        self.call_log.append("helm.status")
+        if namespace in self.status_by_ns:
+            return self.status_by_ns[namespace]
+        return "deployed" if namespace in self.installed else None
 
     def lint(self, chart_path: str, values_file: str) -> None:
         self.call_log.append("helm.lint")
@@ -216,7 +258,8 @@ class Seeded:
 
 @pytest.fixture
 def settings() -> Settings:
-    return Settings(
+    return Settings(  # type: ignore[call-arg]
+        _env_file=None,  # hermético: el .env local (p. ej. dedicated-ip) no debe filtrarse
         JWT_SECRET="secreto-de-pruebas-no-usar-en-produccion",
         NODE_IP="10.0.2.15",
         KUBECONFIG_PATH="/tmp/kubeconfig-prueba",
@@ -231,7 +274,8 @@ RAN_DEFAULT = "10.99.0.0/24"
 def settings_dedicated() -> Settings:
     """Settings en modo ``dedicated-ip`` con un pool de tres IPs (.60–.62)."""
 
-    return Settings(
+    return Settings(  # type: ignore[call-arg]
+        _env_file=None,  # hermético: el .env local (p. ej. dedicated-ip) no debe filtrarse
         JWT_SECRET="secreto-de-pruebas-no-usar-en-produccion",
         NODE_IP="10.0.2.15",
         KUBECONFIG_PATH="/tmp/kubeconfig-prueba",
@@ -314,7 +358,18 @@ def _build_client(
         finally:
             session.close()
 
-    app = create_app()
+    def _startup() -> None:
+        # Arranque real (proceso único → Reconciler) contra los fakes; sus llamadas no
+        # cuentan en las aserciones de orden de los tests.
+        startup_sequence(
+            settings,
+            OrchestrationService(fake_k8s, fake_helm, session_factory, settings),  # type: ignore[arg-type]
+            argv=[],
+        )
+        fake_k8s.call_log.clear()
+        fake_helm.call_log.clear()
+
+    app = create_app(startup=_startup)
     app.dependency_overrides[get_db] = _override_get_db
     app.dependency_overrides[get_k8s] = lambda: fake_k8s
     app.dependency_overrides[get_helm] = lambda: fake_helm
@@ -453,3 +508,64 @@ def build_payload(**overrides: Any) -> dict[str, Any]:
     }
     body.update(overrides)
     return body
+
+
+# ================================================================ F5
+
+
+def insert_testbed(
+    db: Session,
+    user_id: int,
+    template_id: int,
+    state: str,
+    name: str = "uno",
+    ip: str | None = None,
+    flavor_id: str = "small",
+) -> Testbed:
+    """Inserta una fila de testbed en el estado dado (sin pasar por la API)."""
+
+    tb = Testbed(
+        id=f"id-{user_id}-{name}", user_id=user_id, template_id=template_id,
+        flavor_id=flavor_id, name=name, namespace=f"tb-{user_id}-{name}", state=state,
+        helm_release="core",
+        network_config=(
+            '{"mcc": "999", "mnc": "70", "tac": 1, "slices": [{"sst": 1}], '
+            '"dnn": "internet", "ue_subnet": "10.45.0.0/16", '
+            '"subscribers": [{"imsi": "999700000000001"}]}'
+        ),
+        external_ip=ip,
+    )
+    db.add(tb)
+    db.commit()
+    return tb
+
+
+@pytest.fixture
+def file_session_factory(tmp_path: Path) -> Iterator[sessionmaker[Session]]:
+    """SQLite en archivo, una conexión por sesión: para pruebas con hilos reales.
+
+    La ``StaticPool`` in-memory comparte una sola conexión entre hilos y no
+    representaría una carrera entre dos requests.
+    """
+
+    engine = create_engine(
+        f"sqlite:///{tmp_path / 'f5.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+        future=True,
+    )
+    Base.metadata.create_all(engine)
+    yield sessionmaker(bind=engine, autoflush=False, future=True)
+    engine.dispose()
+
+
+def seed_basic(db: Session) -> Seeded:
+    """Usuario seed + flavor ``small`` (2 CPU / 4Gi) + plantilla, en cualquier sesión."""
+
+    user = User(email=SEED_EMAIL, password_hash="x", role="student")
+    flavor = Flavor(id="small", cpu="2", memory="4Gi", max_pods=15)
+    template = Template(
+        name="open5gs-core-full", version="1.1.0", chart_path="charts/open5gs-core-full-1.1.0.tgz"
+    )
+    db.add_all([user, flavor, template])
+    db.commit()
+    return Seeded(user=user, flavor=flavor, template=template)

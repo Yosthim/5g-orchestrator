@@ -7,7 +7,9 @@ from app.core.config import Settings, get_settings
 from app.db.models import User
 from app.orchestration.service import OrchestrationService
 from app.schemas.testbed import (
+    CapacityError,
     ConnectionInfo,
+    ErrorBody,
     TestbedAccepted,
     TestbedCreate,
     TestbedDetail,
@@ -18,7 +20,19 @@ from app.services.testbeds import TestbedService
 router = APIRouter(prefix="/testbeds", tags=["testbeds"])
 
 
-@router.post("", status_code=202)
+@router.post(
+    "",
+    status_code=202,
+    responses={
+        409: {
+            "model": CapacityError,
+            "description": "NAME_ALREADY_EXISTS | USER_QUOTA_EXCEEDED | "
+            "INSUFFICIENT_CLUSTER_CAPACITY (con capacity) | IP_POOL_EXHAUSTED | "
+            "IP_POOL_CONFLICT",
+        },
+        503: {"model": ErrorBody, "description": "CLUSTER_UNAVAILABLE"},
+    },
+)
 def create_testbed(
     payload: TestbedCreate,
     background: BackgroundTasks,

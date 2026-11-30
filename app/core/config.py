@@ -48,11 +48,32 @@ class Settings(BaseSettings):
     RAN_DEFAULT_CIDR: str = "192.168.1.0/24"
     # NODE_IP (F1) en dedicated-ip ya no es la IP de exposición: es la que NP-5 excluye (Q-7).
 
+    # --- Fase 5 ---
+    # Reserva del sistema restada al allocatable del clúster en la admisión (formato K8s).
+    SYSTEM_RESERVE_CPU: str = "2"
+    SYSTEM_RESERVE_MEM: str = "3Gi"
+    MAX_CONCURRENT_DEPLOYS: int = 3  # helm installs simultáneos (semáforo global)
+    # Proceso único: WORKERS es la declaración del operador; además se rechazan las
+    # variables con las que uvicorn arranca varios workers. Cualquiera != 1 → RuntimeError.
+    WORKERS: int = 1
+    WEB_CONCURRENCY: int | None = None
+    UVICORN_WORKERS: int | None = None
+
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     @model_validator(mode="after")
     def _validar_arranque(self) -> "Settings":
-        """Validación de arranque (spec F4 §4.3): si falla, el motor no arranca."""
+        """Validación de arranque (spec F4 §4.3; F5): si falla, el motor no arranca."""
+
+        from app.orchestration.k8s_client import parse_k8s_quantity
+
+        for nombre in ("SYSTEM_RESERVE_CPU", "SYSTEM_RESERVE_MEM"):
+            try:
+                parse_k8s_quantity(getattr(self, nombre))
+            except ValueError as exc:
+                raise ValueError(f"{nombre} inválido: {exc}") from exc
+        if self.MAX_CONCURRENT_DEPLOYS < 1:
+            raise ValueError("MAX_CONCURRENT_DEPLOYS debe ser >= 1")
 
         reservadas = [
             ("POD_CIDR", ipaddress.ip_network(self.POD_CIDR)),

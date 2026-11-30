@@ -1,5 +1,6 @@
 """HelmClient real con ``subprocess.run`` parcheado."""
 
+import json
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -7,8 +8,16 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.config import Settings
+from app.db.models import Testbed
 from app.orchestration.helm_client import HelmClient, HelmError
+from app.orchestration.service import OrchestrationService
+from app.schemas.testbed import Subscriber
+from tests.conftest import FakeK8sClient, Seeded, insert_testbed
+
+K = "465B5CE8B199B49FAA5F0A2EE238A6BC"
 
 KUBECONFIG = "/ruta/kubeconfig"
 
@@ -140,3 +149,49 @@ def test_helmclient_values_tempfile_removed(helm: HelmClient) -> None:
         with pytest.raises(HelmError):
             helm.install("core", "x.tgz", "ns", values)
     assert not vistos["path"].exists()
+
+
+# ================================================================ F5
+
+
+def test_helmclient_subprocess_timeout(
+    helm: HelmClient, db_session: Session, seeded: Seeded, fake_k8s: FakeK8sClient,
+    session_factory: sessionmaker[Session], settings: Settings,
+) -> None:
+    """A5-7: helm colgado → TimeoutExpired del backstop → HelmError → deploy en ERROR."""
+
+    tb = insert_testbed(db_session, seeded.user.id, seeded.template.id, "PENDING")
+    orch = OrchestrationService(fake_k8s, helm, session_factory, settings)  # type: ignore[arg-type]
+    expira = subprocess.TimeoutExpired("helm", 660)
+
+    with patch("subprocess.run", side_effect=expira) as run:
+        orch.deploy_testbed(tb.id, [Subscriber(imsi="999700000000001", k=K, opc=K)])
+
+    assert run.call_args_list[0].kwargs["timeout"] == 600 + 60  # HELM_TIMEOUT + 60
+    db_session.expire_all()
+    fila = db_session.get(Testbed, tb.id)
+    assert fila.state == "ERROR"
+    assert "excedió el tiempo límite" in fila.state_reason
+    assert tb.namespace not in fake_k8s.namespaces  # rollback
+
+
+def test_helmclient_status_deployed(helm: HelmClient) -> None:
+    salida = json.dumps({"name": "core", "info": {"status": "deployed"}})
+    with patch("subprocess.run", return_value=_proc(stdout=salida)) as run:
+        assert helm.status("core", "ns") == "deployed"
+
+    assert run.call_args.args[0] == ["helm", "status", "core", "-n", "ns", "-o", "json"]
+
+
+def test_helmclient_status_not_found_is_none(helm: HelmClient) -> None:
+    with patch("subprocess.run", return_value=_proc(1, stderr="Error: release: not found")):
+        assert helm.status("core", "ns") is None
+
+
+def test_helmclient_status_other_error_raises(helm: HelmClient) -> None:
+    with patch("subprocess.run", return_value=_proc(1, stderr="Kubernetes cluster unreachable")):
+        with pytest.raises(HelmError):
+            helm.status("core", "ns")
+    with patch("subprocess.run", return_value=_proc(stdout="no-json")):
+        with pytest.raises(HelmError):
+            helm.status("core", "ns")

@@ -1,5 +1,6 @@
 """Adaptador del CLI ``helm`` v3 (subprocess). Portable Linux/Windows."""
 
+import json
 import os
 import subprocess
 import tempfile
@@ -75,6 +76,23 @@ class HelmClient:
         if proc.returncode != 0 and "not found" in (proc.stderr or "").lower():
             return
         self._check(proc, "uninstall")
+
+    def status(self, release: str, namespace: str) -> str | None:
+        """Estado del release (``deployed``, ``failed``…) o ``None`` si no existe.
+
+        Lo usa el Reconciler para decidir si un ``CREATING`` interrumpido llegó a desplegarse.
+        """
+
+        proc = self._run(["status", release, "-n", namespace, "-o", "json"])
+        if proc.returncode != 0 and "not found" in (proc.stderr or "").lower():
+            return None
+        self._check(proc, "status")
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise HelmError(f"helm status devolvió JSON inválido: {exc}") from exc
+        status = (data.get("info") or {}).get("status")
+        return None if status is None else str(status)
 
     def lint(self, chart_path: str, values_file: str) -> None:
         self._check(self._run(["lint", str(chart_path), "-f", str(values_file)]), "lint")

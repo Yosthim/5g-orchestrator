@@ -3,6 +3,7 @@
 import ipaddress
 import json
 import secrets
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -12,15 +13,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
-from app.db.models import Flavor, Template, Testbed, User
+from app.db.models import Flavor, Template, Testbed, TestbedEvent, User
 from app.orchestration.endpoints import IPAllocator, IPPoolExhausted
 from app.orchestration.fsm import InvalidTransition, State, transition
 from app.orchestration.isolation import NGAP_PORT
-from app.orchestration.k8s_client import K8sClient, NamespaceNotFound
+from app.orchestration.k8s_client import ClusterUnavailable, K8sClient, NamespaceNotFound
 from app.schemas.testbed import (
     ConnectionInfo,
     Endpoint,
     NetworkConfig,
+    PodStatus,
+    ServiceInfo,
     Subscriber,
     SubscriberCredentials,
     TestbedCreate,
@@ -28,7 +31,13 @@ from app.schemas.testbed import (
     TestbedSummary,
     strip_secrets,
 )
+from app.services.admission import AdmissionService, InsufficientCapacity
 from app.services.errors import ApiError
+
+# Serializa la sección crítica del POST (doc maestro 6.1): límite por usuario → nombre →
+# admisión → IP → INSERT. Único en el proceso (que a su vez es único: verificación de
+# arranque). Los índices UNIQUE quedan como segunda línea de defensa.
+CREATION_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -40,6 +49,20 @@ class CreatedTestbed:
 
 def _iso(dt: datetime) -> str:
     return dt.isoformat()
+
+
+def health_from_pods(pods: list[PodStatus]) -> tuple[str, list[str]]:
+    """``HEALTHY`` si todos los pods CNF están Ready; si no ``DEGRADED`` con los no listos.
+
+    Los pods de Jobs hook (``kind=job``, Succeeded y nunca Ready) no cuentan. Un
+    namespace sin pods CNF es ``DEGRADED``.
+    """
+
+    cnfs = [p for p in pods if p.kind == "cnf"]
+    malos = sorted(p.name for p in cnfs if not p.ready)
+    if cnfs and not malos:
+        return "HEALTHY", []
+    return "DEGRADED", malos
 
 
 def _es_admin(user: User) -> bool:
@@ -56,10 +79,12 @@ class TestbedService:
         k8s: K8sClient,
         settings: Settings,
         ip_allocator: IPAllocator | None = None,
+        admission: AdmissionService | None = None,
     ) -> None:
         self._db = db
         self._k8s = k8s
         self._settings = settings
+        self._admission = admission or AdmissionService(db, k8s, settings)
         self._ips = ip_allocator or IPAllocator(
             settings.EXTERNAL_IP_POOL, settings.NODE_IP, settings.EXPOSURE_MODE
         )
@@ -77,10 +102,62 @@ class TestbedService:
         self._validar_ue_subnet(cfg)
         self._validar_allowed_ran_cidr(cfg)
 
-        # Cuota por usuario ANTES del conflicto de IP (spec F2 §5 #1): en hostport el índice
-        # de external_ip ya limita a uno en todo el sistema y el código debe ser determinista.
-        # Cuenta todo estado != TERMINATED (ERROR incluido).
-        activos = db.scalar(
+        # Claves: las que faltan las genera el motor (módulo secrets, nunca random).
+        completos: list[Subscriber] = []
+        generated: list[SubscriberCredentials] = []
+        for sub in cfg.subscribers:
+            if sub.k is None:
+                k, opc = secrets.token_hex(16).upper(), secrets.token_hex(16).upper()
+                completos.append(Subscriber(imsi=sub.imsi, k=k, opc=opc))
+                generated.append(SubscriberCredentials(imsi=sub.imsi, k=k, opc=opc))
+            else:
+                completos.append(sub)
+
+        # Orden de rechazos (spec F5 §0 #3): 404 → 422 → USER_QUOTA_EXCEEDED →
+        # NAME_ALREADY_EXISTS → INSUFFICIENT_CLUSTER_CAPACITY → IP_POOL_EXHAUSTED
+        # (IP_POOL_CONFLICT en hostport). Desde el límite por usuario, dentro del lock.
+        with CREATION_LOCK:
+            self._verificar_limite_usuario(user)
+            if db.scalar(
+                select(Testbed.id).where(Testbed.user_id == user.id, Testbed.name == payload.name)
+            ):
+                raise ApiError(409, "NAME_ALREADY_EXISTS", "Ya tienes un testbed con ese nombre")
+            self._admitir(flavor, user)
+            external_ip = self._asignar_ip()
+
+            testbed_id = str(uuid.uuid4())
+            tb = Testbed(
+                id=testbed_id,
+                user_id=user.id,
+                template_id=template.id,
+                flavor_id=flavor.id,
+                name=payload.name,
+                namespace=f"tb-{user.id}-{testbed_id[:8]}",
+                helm_release=self._settings.HELM_RELEASE,
+                state=State.PENDING.value,
+                network_config=json.dumps(strip_secrets(cfg)),
+                external_ip=external_ip,
+            )
+            db.add(tb)
+            try:
+                db.flush()  # la fila del testbed antes que su evento (FK)
+                # Evento inicial (from nulo → PENDING) en la misma transacción que el INSERT.
+                db.add(TestbedEvent(testbed_id=testbed_id, from_state=None, to_state=tb.state))
+                db.commit()
+            except IntegrityError as exc:
+                # Segunda línea de defensa: con el lock no debería ocurrir (spec F4 S-10).
+                db.rollback()
+                if "external_ip" in str(exc.orig).lower():
+                    raise ApiError(409, "IP_POOL_CONFLICT", self._msg_conflicto_ip()) from exc
+                raise ApiError(
+                    409, "NAME_ALREADY_EXISTS", "Ya tienes un testbed con ese nombre"
+                ) from exc
+        db.refresh(tb)
+        return CreatedTestbed(testbed=tb, subscribers=completos, generated=generated)
+
+    def _verificar_limite_usuario(self, user: User) -> None:
+        # Cuenta todo estado != TERMINATED (ERROR incluido): regla única de conteo (F5 §0 #2).
+        activos = self._db.scalar(
             select(func.count())
             .select_from(Testbed)
             .where(Testbed.user_id == user.id, Testbed.state != State.TERMINATED.value)
@@ -94,49 +171,26 @@ class TestbedService:
                 "elimina alguno antes de crear otro",
             )
 
-        if db.scalar(
-            select(Testbed.id).where(Testbed.user_id == user.id, Testbed.name == payload.name)
-        ):
-            raise ApiError(409, "NAME_ALREADY_EXISTS", "Ya tienes un testbed con ese nombre")
+    def _admitir(self, flavor: Flavor, user: User) -> None:
+        """Control de admisión (doc maestro 7.4): 409 auditado, o 503 si no hay clúster."""
 
-        external_ip = self._asignar_ip()
-
-        # Claves: las que faltan las genera el motor (módulo secrets, nunca random).
-        completos: list[Subscriber] = []
-        generated: list[SubscriberCredentials] = []
-        for sub in cfg.subscribers:
-            if sub.k is None:
-                k, opc = secrets.token_hex(16).upper(), secrets.token_hex(16).upper()
-                completos.append(Subscriber(imsi=sub.imsi, k=k, opc=opc))
-                generated.append(SubscriberCredentials(imsi=sub.imsi, k=k, opc=opc))
-            else:
-                completos.append(sub)
-
-        testbed_id = str(uuid.uuid4())
-        tb = Testbed(
-            id=testbed_id,
-            user_id=user.id,
-            template_id=template.id,
-            flavor_id=flavor.id,
-            name=payload.name,
-            namespace=f"tb-{user.id}-{testbed_id[:8]}",
-            helm_release=self._settings.HELM_RELEASE,
-            state=State.PENDING.value,
-            network_config=json.dumps(strip_secrets(cfg)),
-            external_ip=external_ip,
-        )
-        db.add(tb)
+        flavor_id = flavor.id
         try:
-            db.commit()
-        except IntegrityError as exc:
-            db.rollback()
-            if "external_ip" in str(exc.orig).lower():
-                raise ApiError(409, "IP_POOL_CONFLICT", self._msg_conflicto_ip()) from exc
+            self._admission.check(flavor, user.id)
+        except InsufficientCapacity as exc:
             raise ApiError(
-                409, "NAME_ALREADY_EXISTS", "Ya tienes un testbed con ese nombre"
+                409,
+                "INSUFFICIENT_CLUSTER_CAPACITY",
+                f"El clúster no tiene capacidad para un testbed '{flavor_id}' en este "
+                "momento. Reintenta más tarde o elimina un testbed propio.",
+                extra={"capacity": {"requested": exc.requested, "available": exc.available}},
             ) from exc
-        db.refresh(tb)
-        return CreatedTestbed(testbed=tb, subscribers=completos, generated=generated)
+        except ClusterUnavailable as exc:
+            raise ApiError(
+                503,
+                "CLUSTER_UNAVAILABLE",
+                "No se pudo consultar la capacidad del clúster; reintenta en unos minutos",
+            ) from exc
 
     def _dedicated_ip(self) -> bool:
         return self._settings.EXPOSURE_MODE == "dedicated-ip"
@@ -159,8 +213,8 @@ class TestbedService:
                 "reintenta cuando se elimine alguno",
             ) from exc
         # En hostport la IP del nodo es única: si está ocupada, conflicto (el allocator
-        # no consume pool). En dedicated-ip el allocator ya excluye las ocupadas y una
-        # carrera residual la resuelve el índice UNIQUE en el INSERT (hasta el lock de F5).
+        # no consume pool). En dedicated-ip el allocator ya excluye las ocupadas; con
+        # CREATION_LOCK no hay carrera (el índice UNIQUE queda como segunda defensa).
         if not self._dedicated_ip() and self._db.scalar(
             select(Testbed.id).where(
                 Testbed.external_ip == external_ip, Testbed.state != State.TERMINATED.value
@@ -220,14 +274,33 @@ class TestbedService:
             created_at=_iso(tb.created_at),
         )
 
+    def compute_health(self, tb: Testbed) -> tuple[str | None, list[str]]:
+        """Salud calculada en vivo (doc maestro 7.5); nunca se persiste.
+
+        ``(None, [])`` si el testbed no está ACTIVE; ``("UNKNOWN", [])`` si el namespace
+        no existe o el clúster no responde.
+        """
+
+        health, unhealthy, _, _ = self._observar(tb)
+        return health, unhealthy
+
+    def _observar(
+        self, tb: Testbed
+    ) -> tuple[str | None, list[str], list[PodStatus], list[ServiceInfo]]:
+        """Una sola lectura del clúster para la salud y el mapa interno del GET."""
+
+        if tb.state != State.ACTIVE.value:
+            return None, [], [], []
+        try:
+            pods = self._k8s.get_pods_status(tb.namespace)
+            services = self._k8s.get_services(tb.namespace)
+        except (NamespaceNotFound, ClusterUnavailable):
+            return "UNKNOWN", [], [], []
+        health, unhealthy = health_from_pods(pods)
+        return health, unhealthy, pods, services
+
     def detail(self, tb: Testbed) -> TestbedDetail:
-        pods, services = [], []
-        if tb.state == State.ACTIVE.value:
-            try:
-                pods = self._k8s.get_pods_status(tb.namespace)
-                services = self._k8s.get_services(tb.namespace)
-            except NamespaceNotFound:
-                pods, services = [], []
+        health, unhealthy, pods, services = self._observar(tb)
         return TestbedDetail(
             **self.summary(tb).model_dump(),
             state_reason=tb.state_reason,
@@ -235,6 +308,9 @@ class TestbedService:
             template_id=tb.template_id,
             network_config=json.loads(tb.network_config),
             updated_at=_iso(tb.updated_at),
+            external_ip=tb.external_ip,
+            health=health,
+            unhealthy_pods=unhealthy,
             pods=pods,
             services=services,
         )

@@ -6,7 +6,7 @@ from enum import StrEnum
 from sqlalchemy import update
 from sqlalchemy.orm import Session
 
-from app.db.models import Testbed
+from app.db.models import Testbed, TestbedEvent
 
 
 class State(StrEnum):
@@ -18,8 +18,10 @@ class State(StrEnum):
     TERMINATED = "TERMINATED"
 
 
+# PENDING→ERROR (F5): solo lo usa el Reconciler con un PENDING interrumpido por un
+# reinicio (spec-fase-5 rev. 2 §0 #1); pendiente de propagar al doc maestro 6.2.
 VALID: dict[State, set[State]] = {
-    State.PENDING: {State.CREATING},
+    State.PENDING: {State.CREATING, State.ERROR},
     State.CREATING: {State.ACTIVE, State.ERROR},
     State.ACTIVE: {State.DELETING},
     State.ERROR: {State.DELETING},
@@ -47,7 +49,9 @@ def transition(
     """Cambia el estado con ``UPDATE … WHERE state=:expected``.
 
     Lanza :class:`InvalidTransition` si el par no está en ``VALID``. Devuelve
-    ``False`` (sin cambios) si el estado real ya no es ``expected``.
+    ``False`` (sin cambios) si el estado real ya no es ``expected``. Si el cambio se
+    aplica, inserta la fila de ``testbed_events`` (from, to, detail=reason) en la misma
+    transacción; un guard fallido no deja evento.
     """
 
     expected, to = State(expected), State(to)
@@ -65,5 +69,13 @@ def transition(
         .where(Testbed.id == testbed_id, Testbed.state == expected.value)
         .values(**values)
     )
+    if result.rowcount != 1:
+        db.rollback()
+        return False
+    db.add(
+        TestbedEvent(
+            testbed_id=testbed_id, from_state=expected.value, to_state=to.value, detail=reason
+        )
+    )
     db.commit()
-    return result.rowcount == 1
+    return True

@@ -80,6 +80,17 @@ def get_user_service(db: Session = Depends(get_db)) -> UserService:
     return UserService(db)
 
 
+def build_orchestration(settings: Settings) -> OrchestrationService:
+    """Orquestación real fuera de un request (lifespan: Reconciler de arranque)."""
+
+    return OrchestrationService(
+        K8sClient(kubeconfig_path=settings.KUBECONFIG_PATH),
+        HelmClient(settings.HELM_BIN, settings.HELM_TIMEOUT, settings.KUBECONFIG_PATH),
+        SessionLocal,
+        settings,
+    )
+
+
 def get_orchestration(
     k8s: K8sClient = Depends(get_k8s),
     helm: HelmClient = Depends(get_helm),

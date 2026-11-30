@@ -19,7 +19,8 @@ def seed_settings(tmp_path: Path) -> Settings:
     (tmp_path / "open5gs-core-full-1.1.0.tgz").write_bytes(b"tgz")
     for values in ("valores-prueba.yaml", "valores-dedicated.yaml"):
         (tmp_path / values).write_text("global: {}\n", encoding="utf-8")
-    return Settings(
+    return Settings(  # type: ignore[call-arg]
+        _env_file=None,  # hermético: el .env local (p. ej. dedicated-ip) no debe filtrarse
         JWT_SECRET="s", NODE_IP="10.0.2.15", CHARTS_DIR=str(tmp_path),
         SEED_EMAIL="seed@example.com", SEED_PASSWORD="clave-123",
         SEED_ADMIN_EMAIL="Admin@Example.com", SEED_ADMIN_PASSWORD="clave-admin-123",
@@ -94,7 +95,8 @@ def test_seed_rejects_template_when_dedicated_fails(
 
 
 def test_seed_requires_password(db_session: Session, fake_helm: FakeHelmClient) -> None:
-    sin_clave = Settings(
+    sin_clave = Settings(  # type: ignore[call-arg]
+        _env_file=None,  # hermético: el .env local (p. ej. dedicated-ip) no debe filtrarse
         JWT_SECRET="s", NODE_IP="10.0.2.15", SEED_PASSWORD=None, SEED_ADMIN_PASSWORD="x" * 8
     )
 

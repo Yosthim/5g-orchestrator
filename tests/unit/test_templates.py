@@ -33,7 +33,8 @@ def charts_dir(tmp_path: Path) -> Path:
 def settings(charts_dir: Path) -> Settings:
     """Sobrescribe el fixture global: CHARTS_DIR aislado y tope de subida pequeño."""
 
-    return Settings(
+    return Settings(  # type: ignore[call-arg]
+        _env_file=None,  # hermético: el .env local (p. ej. dedicated-ip) no debe filtrarse
         JWT_SECRET="secreto-de-pruebas-no-usar-en-produccion",
         NODE_IP="10.0.2.15",
         KUBECONFIG_PATH="/tmp/kubeconfig-prueba",

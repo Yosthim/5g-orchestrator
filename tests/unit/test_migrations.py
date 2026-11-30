@@ -17,7 +17,9 @@ from sqlalchemy.exc import IntegrityError
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-_EXPECTED_TABLES = {"users", "templates", "flavors", "testbeds"}
+_EXPECTED_TABLES = {
+    "users", "templates", "flavors", "testbeds", "testbed_events", "admission_rejections",
+}
 _EXPECTED_COLUMNS = {
     "users": {"id", "email", "password_hash", "role", "created_at"},
     "templates": {
@@ -29,6 +31,11 @@ _EXPECTED_COLUMNS = {
         "id", "user_id", "template_id", "flavor_id", "name", "namespace",
         "helm_release", "state", "state_reason", "network_config",
         "external_ip", "created_at", "updated_at", "deleted_at",
+    },
+    # F5 (migración 0002)
+    "testbed_events": {"id", "testbed_id", "from_state", "to_state", "detail", "created_at"},
+    "admission_rejections": {
+        "id", "user_id", "flavor_id", "requested", "available", "created_at",
     },
 }
 
@@ -124,3 +131,14 @@ def test_partial_index_permite_ip_repetida_solo_en_terminated(
     with pytest.raises(IntegrityError):  # noqa: PT012
         with migrated_engine.begin() as conn:
             _insert_testbed(conn, "c", "CREATING", "10.0.0.5")  # colisiona con 'a'
+
+
+def test_migration_0002_events_index_and_nullable_from(migrated_engine: Engine) -> None:
+    """F5: ``from_state`` nulo (evento de creación) e índice por ``testbed_id``."""
+
+    inspector = inspect(migrated_engine)
+    cols = {c["name"]: c for c in inspector.get_columns("testbed_events")}
+    assert cols["from_state"]["nullable"] is True
+    assert cols["to_state"]["nullable"] is False
+    idx = {i["name"] for i in inspector.get_indexes("testbed_events")}
+    assert "ix_testbed_events_testbed_id" in idx

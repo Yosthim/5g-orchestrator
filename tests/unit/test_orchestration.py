@@ -1,16 +1,29 @@
 """OrchestrationService: flujos deploy/delete con FakeK8sClient y FakeHelmClient."""
 
 import json
+import threading
+import time
+from collections.abc import Callable
 
 import pytest
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
 
-from app.db.models import Testbed
+import app.orchestration.service as service_module
+from app.core.config import Settings, get_settings
+from app.db.models import Testbed, TestbedEvent
 from app.orchestration.fsm import State
 from app.orchestration.isolation import build_network_policies
 from app.orchestration.service import OrchestrationService
 from app.schemas.testbed import Subscriber
-from tests.conftest import RAN_DEFAULT, FakeHelmClient, FakeK8sClient, Seeded
+from tests.conftest import (
+    RAN_DEFAULT,
+    FakeHelmClient,
+    FakeK8sClient,
+    Seeded,
+    insert_testbed,
+    seed_basic,
+)
 
 K, OPC = "465B5CE8B199B49FAA5F0A2EE238A6BC", "E8ED289DEBA952E4283B54E88E6183CA"
 SUBS = [Subscriber(imsi="999700000000001", k=K, opc=OPC)]
@@ -373,3 +386,185 @@ def test_deploy_dedicated_values_use_assigned_ip(
     assert fake_helm.last_values["global"]["exposure"] == {
         "mode": "dedicated-ip", "address": "192.168.10.60",
     }
+
+
+# ================================================================ F5
+
+
+def test_state_reason_lb_without_ip(
+    orchestration_dedicated: OrchestrationService, db_session: Session, tb_dedicated: Testbed,
+    fake_k8s: FakeK8sClient, fake_helm: FakeHelmClient, call_log: list[str],
+) -> None:
+    """helm falla en dedicated-ip con un Service LB sin IP → el state_reason lo nombra."""
+
+    fake_helm.install_result = "timeout"
+    fake_k8s.lb_without_ip_by_ns["tb-1-aaaa"] = ["core-amf-ngap"]
+
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    row = _estado(db_session)
+    assert row.state == "ERROR"
+    assert row.state_reason.startswith("Service core-amf-ngap sin IP externa; HelmError")
+    assert "timed out" in row.state_reason
+    # el diagnóstico se toma antes del rollback (que borra el namespace)
+    assert call_log.index("get_services_without_external_ip") < call_log.index(
+        "delete_namespace"
+    )
+
+
+def test_state_reason_lb_diagnosis_is_best_effort(
+    orchestration_dedicated: OrchestrationService, db_session: Session, tb_dedicated: Testbed,
+    fake_k8s: FakeK8sClient, fake_helm: FakeHelmClient,
+) -> None:
+    fake_helm.install_result = "error"
+    fake_k8s.fail_on.add("get_services_without_external_ip")
+
+    orchestration_dedicated.deploy_testbed("tb-id-1", SUBS)
+
+    row = _estado(db_session)
+    assert row.state == "ERROR" and row.state_reason.startswith("HelmError")
+
+
+def test_state_reason_no_lb_diagnosis_in_hostport(
+    orchestration: OrchestrationService, db_session: Session, tb: Testbed,
+    fake_k8s: FakeK8sClient, fake_helm: FakeHelmClient, call_log: list[str],
+) -> None:
+    fake_helm.install_result = "timeout"
+    fake_k8s.lb_without_ip_by_ns["tb-1-aaaa"] = ["core-amf-ngap"]
+
+    orchestration.deploy_testbed("tb-id-1", SUBS)
+
+    assert "get_services_without_external_ip" not in call_log
+    assert "sin IP externa" not in _estado(db_session).state_reason
+
+
+def test_deploy_writes_fsm_events(
+    orchestration: OrchestrationService, db_session: Session, tb: Testbed,
+    fake_helm: FakeHelmClient,
+) -> None:
+    """A5-5: el despliegue deja PENDING→CREATING→ERROR con el motivo del rollback."""
+
+    fake_helm.install_result = "error"
+
+    orchestration.deploy_testbed("tb-id-1", SUBS)
+
+    eventos = list(db_session.scalars(select(TestbedEvent).order_by(TestbedEvent.id)))
+    assert [(e.from_state, e.to_state) for e in eventos] == [
+        ("PENDING", "CREATING"), ("CREATING", "ERROR"),
+    ]
+    assert eventos[-1].detail == _estado(db_session).state_reason
+
+
+# ---------------------------------------------------------------- semáforo (hilos)
+
+_BLOQUE = [
+    "create_namespace", "apply_resource_quota", "apply_limit_range",
+    "helm.install", "get_pods_status",
+]
+
+
+@pytest.fixture
+def dos_pendientes(
+    file_session_factory: sessionmaker[Session],
+) -> tuple[sessionmaker[Session], list[str]]:
+    with file_session_factory() as s:
+        seeded = seed_basic(s)
+        ids = [
+            insert_testbed(s, seeded.user.id, seeded.template.id, "PENDING", name=n).id
+            for n in ("a", "b")
+        ]
+    return file_session_factory, ids
+
+
+def _estado_de(factory: sessionmaker[Session], tb_id: str) -> str:
+    with factory() as s:
+        return s.get(Testbed, tb_id).state
+
+
+def _en_hilo(orch: OrchestrationService, tb_id: str) -> threading.Thread:
+    h = threading.Thread(target=orch.deploy_testbed, args=(tb_id, SUBS))
+    h.start()
+    return h
+
+
+def _esperar(cond: Callable[[], bool], timeout: float = 5.0) -> bool:
+    limite = time.monotonic() + timeout
+    while time.monotonic() < limite:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_deploy_semaphore_limits(
+    dos_pendientes: tuple[sessionmaker[Session], list[str]], fake_k8s: FakeK8sClient,
+    fake_helm: FakeHelmClient, settings: Settings, call_log: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Con Semaphore(1) dos deploys no se solapan: el call_log no se intercala."""
+
+    factory, (a, b) = dos_pendientes
+    monkeypatch.setattr(service_module, "DEPLOY_SEMAPHORE", threading.Semaphore(1))
+    fake_helm.install_gate = threading.Event()
+    orch = OrchestrationService(fake_k8s, fake_helm, factory, settings)  # type: ignore[arg-type]
+
+    h1 = _en_hilo(orch, a)
+    assert fake_helm.install_started.wait(timeout=5)  # A dentro de helm (semáforo tomado)
+    h2 = _en_hilo(orch, b)
+    time.sleep(0.2)  # margen para que B intente entrar
+    assert call_log == _BLOQUE[:4]  # B no avanzó: sigue esperando el semáforo
+
+    fake_helm.install_gate.set()
+    h1.join(timeout=10)
+    h2.join(timeout=10)
+
+    assert call_log == _BLOQUE * 2
+    assert {_estado_de(factory, a), _estado_de(factory, b)} == {"ACTIVE"}
+
+
+def test_deploy_stays_pending_while_waiting(
+    dos_pendientes: tuple[sessionmaker[Session], list[str]], fake_k8s: FakeK8sClient,
+    fake_helm: FakeHelmClient, settings: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mientras espera el semáforo el testbed sigue en PENDING; al adquirirlo, CREATING."""
+
+    factory, (a, b) = dos_pendientes
+    monkeypatch.setattr(service_module, "DEPLOY_SEMAPHORE", threading.Semaphore(1))
+    fake_helm.install_gate = threading.Event()
+    orch = OrchestrationService(fake_k8s, fake_helm, factory, settings)  # type: ignore[arg-type]
+
+    h1 = _en_hilo(orch, a)
+    assert fake_helm.install_started.wait(timeout=5)
+    h2 = _en_hilo(orch, b)
+    time.sleep(0.2)
+
+    assert _estado_de(factory, a) == "CREATING"
+    assert _estado_de(factory, b) == "PENDING"
+
+    fake_helm.install_gate.set()
+    h1.join(timeout=10)
+    h2.join(timeout=10)
+    assert _esperar(lambda: _estado_de(factory, b) == "ACTIVE")
+    with factory() as s:
+        eventos_b = [
+            (e.from_state, e.to_state)
+            for e in s.scalars(
+                select(TestbedEvent).where(TestbedEvent.testbed_id == b).order_by(TestbedEvent.id)
+            )
+        ]
+    assert eventos_b == [("PENDING", "CREATING"), ("CREATING", "ACTIVE")]
+
+
+def test_deploy_semaphore_sized_from_settings() -> None:
+    """El semáforo del módulo admite MAX_CONCURRENT_DEPLOYS adquisiciones y ni una más."""
+
+    n = get_settings().MAX_CONCURRENT_DEPLOYS
+    sem = service_module.DEPLOY_SEMAPHORE
+    adquiridos = [sem.acquire(blocking=False) for _ in range(n)]
+    try:
+        assert all(adquiridos)
+        assert sem.acquire(blocking=False) is False
+    finally:
+        for ok in adquiridos:
+            if ok:
+                sem.release()

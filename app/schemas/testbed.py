@@ -143,8 +143,34 @@ class TestbedDetail(TestbedSummary):
     template_id: int
     network_config: dict[str, Any]
     updated_at: str
+    # IP asignada (dedicated-ip) o NODE_IP (hostport); null en filas sin IP.
+    external_ip: str | None = None
+    # Calculada en vivo, nunca persistida: solo con state == ACTIVE (null en otro caso).
+    health: Literal["HEALTHY", "DEGRADED", "UNKNOWN"] | None = None
+    unhealthy_pods: list[str] = []
     pods: list[PodStatus] = []
     services: list[ServiceInfo] = []
+
+
+class ErrorBody(BaseModel):
+    detail: str
+    code: str
+
+
+class CapacityAmount(BaseModel):
+    cpu: str
+    memory: str
+
+
+class Capacity(BaseModel):
+    requested: CapacityAmount
+    available: CapacityAmount
+
+
+class CapacityError(ErrorBody):
+    """Cuerpo del ``409 INSUFFICIENT_CLUSTER_CAPACITY`` (spec F5 §2; solo documentación)."""
+
+    capacity: Capacity | None = None
 
 
 class Endpoint(BaseModel):

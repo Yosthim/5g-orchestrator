@@ -1,9 +1,10 @@
 """FSM: tabla de transiciones y guard optimista (C1, C6)."""
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.db.models import Testbed
+from app.db.models import Testbed, TestbedEvent
 from app.orchestration.fsm import VALID, InvalidTransition, State, transition
 from tests.conftest import Seeded
 
@@ -30,6 +31,7 @@ _PARES = [(o, d) for o, ds in VALID.items() for d in ds]
 def test_fsm_table_matches_design() -> None:
     assert _PARES and set(_PARES) == {
         (State.PENDING, State.CREATING),
+        (State.PENDING, State.ERROR),  # F5: Reconciler (PENDING interrumpido)
         (State.CREATING, State.ACTIVE),
         (State.CREATING, State.ERROR),
         (State.ACTIVE, State.DELETING),
@@ -81,3 +83,29 @@ def test_fsm_optimistic_guard(db_session: Session, seeded: Seeded) -> None:
 
 def test_fsm_missing_row_returns_false(db_session: Session, seeded: Seeded) -> None:
     assert transition(db_session, "no-existe", State.PENDING, State.CREATING) is False
+
+
+def _eventos(db: Session) -> list[TestbedEvent]:
+    return list(db.scalars(select(TestbedEvent).order_by(TestbedEvent.id)))
+
+
+def test_fsm_writes_event(db_session: Session, seeded: Seeded) -> None:
+    """A5-5: toda transición aplicada deja su fila from/to/detail."""
+
+    _testbed(db_session, seeded, State.CREATING)
+
+    assert transition(db_session, "tb-1", State.CREATING, State.ERROR, "helm falló")
+
+    (ev,) = _eventos(db_session)
+    assert (ev.testbed_id, ev.from_state, ev.to_state, ev.detail) == (
+        "tb-1", "CREATING", "ERROR", "helm falló",
+    )
+    assert ev.created_at is not None
+
+
+def test_fsm_failed_guard_writes_no_event(db_session: Session, seeded: Seeded) -> None:
+    _testbed(db_session, seeded, State.ACTIVE)
+
+    assert transition(db_session, "tb-1", State.CREATING, State.ERROR) is False
+
+    assert _eventos(db_session) == []

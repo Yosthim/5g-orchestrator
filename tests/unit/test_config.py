@@ -3,9 +3,11 @@
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.core.config import Settings
+from app.main import check_single_process, create_app, startup_sequence
 
 BASE: dict[str, Any] = {
     "JWT_SECRET": "secreto-de-pruebas-no-usar-en-produccion",
@@ -58,3 +60,78 @@ def test_settings_hostport_does_not_require_pool() -> None:
 def test_settings_hostport_still_rejects_overlapping_ran_default() -> None:
     with pytest.raises(ValidationError):
         _settings(EXPOSURE_MODE="hostport", EXTERNAL_IP_POOL="", RAN_DEFAULT_CIDR="10.43.0.0/16")
+
+
+# ================================================================ F5 — proceso único (A5-6)
+
+
+class _Espia:
+    def __init__(self) -> None:
+        self.reconciliado = False
+
+    def reconcile(self) -> None:
+        self.reconciliado = True
+
+
+@pytest.mark.parametrize(
+    ("entorno", "argv"),
+    [
+        ({"WORKERS": "2"}, []),
+        ({"WEB_CONCURRENCY": "2"}, []),
+        ({"UVICORN_WORKERS": "2"}, []),
+        ({}, ["uvicorn", "app.main:app", "--workers", "2"]),
+        ({}, ["uvicorn", "app.main:app", "--workers=4"]),
+    ],
+)
+def test_startup_workers_guard(
+    monkeypatch: pytest.MonkeyPatch, entorno: dict[str, str], argv: list[str]
+) -> None:
+    """Cualquier indicio de >1 worker → RuntimeError en el lifespan, antes del Reconciler."""
+
+    for var in ("WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        monkeypatch.delenv(var, raising=False)
+    for var, valor in entorno.items():
+        monkeypatch.setenv(var, valor)
+    settings = _settings()
+    espia = _Espia()
+
+    with pytest.raises(RuntimeError, match="único proceso"):
+        check_single_process(settings, argv)
+
+    app = create_app(startup=lambda: startup_sequence(settings, espia, argv))
+    with pytest.raises(RuntimeError):
+        with TestClient(app):
+            pass  # pragma: no cover — el arranque lanza antes
+    assert espia.reconciliado is False  # proceso único se verifica ANTES de reconcile()
+
+
+@pytest.mark.parametrize(
+    ("entorno", "argv"),
+    [
+        ({}, []),
+        ({"WORKERS": "1", "WEB_CONCURRENCY": "1", "UVICORN_WORKERS": "1"}, []),
+        ({}, ["uvicorn", "app.main:app", "--workers", "1"]),
+        ({}, ["uvicorn", "app.main:app", "--workers=1", "--reload"]),
+    ],
+)
+def test_startup_single_process_ok(
+    monkeypatch: pytest.MonkeyPatch, entorno: dict[str, str], argv: list[str]
+) -> None:
+    for var in ("WORKERS", "WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        monkeypatch.delenv(var, raising=False)
+    for var, valor in entorno.items():
+        monkeypatch.setenv(var, valor)
+    espia = _Espia()
+
+    app = create_app(startup=lambda: startup_sequence(_settings(), espia, argv))
+    with TestClient(app):
+        assert espia.reconciliado is True
+
+
+@pytest.mark.parametrize(
+    "cambios",
+    [{"SYSTEM_RESERVE_CPU": "dos"}, {"SYSTEM_RESERVE_MEM": "3GB!"}, {"MAX_CONCURRENT_DEPLOYS": 0}],
+)
+def test_settings_f5_invalid(cambios: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        _settings(**cambios)

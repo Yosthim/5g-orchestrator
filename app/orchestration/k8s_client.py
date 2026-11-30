@@ -7,7 +7,10 @@ el clúster vive en ``app/orchestration/``; ningún otro paquete importa
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import re
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from app.schemas.testbed import PodStatus, ServiceInfo, ServicePort
@@ -21,6 +24,74 @@ _REQUEST_TIMEOUT_S = 30
 
 class NamespaceNotFound(Exception):
     """El namespace consultado no existe."""
+
+
+class ClusterUnavailable(Exception):
+    """El API de Kubernetes no responde (túnel caído, red, 5xx, kubeconfig ilegible).
+
+    Lo distingue de un error "de negocio" del API (404, 403, 409…), que se propaga tal cual.
+    """
+
+
+_SUFIJOS: dict[str, Decimal] = {
+    "": Decimal(1),
+    "m": Decimal("0.001"),
+    "k": Decimal(10) ** 3,
+    "M": Decimal(10) ** 6,
+    "G": Decimal(10) ** 9,
+    "T": Decimal(10) ** 12,
+    "P": Decimal(10) ** 15,
+    "E": Decimal(10) ** 18,
+    "Ki": Decimal(2) ** 10,
+    "Mi": Decimal(2) ** 20,
+    "Gi": Decimal(2) ** 30,
+    "Ti": Decimal(2) ** 40,
+    "Pi": Decimal(2) ** 50,
+    "Ei": Decimal(2) ** 60,
+}
+_QUANTITY = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([a-zA-Z]{0,2})\s*$")
+
+
+def parse_k8s_quantity(q: str) -> Decimal | int:
+    """Normaliza una cantidad K8s: ``"500m"`` → ``Decimal("0.5")``, ``"4Gi"`` → bytes, ``"2"`` → 2.
+
+    Devuelve ``int`` si el valor es entero y ``Decimal`` si no. ``ValueError`` si no
+    se reconoce el formato o el sufijo.
+    """
+
+    m = _QUANTITY.match(str(q))
+    if m is None or m.group(2) not in _SUFIJOS:
+        raise ValueError(f"cantidad de Kubernetes no válida: {q!r}")
+    valor = Decimal(m.group(1)) * _SUFIJOS[m.group(2)]
+    if valor == valor.to_integral_value():
+        return int(valor)
+    return valor.normalize()
+
+
+def _es_indisponibilidad(exc: BaseException) -> bool:
+    """¿El fallo significa "no se pudo hablar con el clúster"?"""
+
+    from kubernetes.client.rest import ApiException
+    from kubernetes.config.config_exception import ConfigException
+    from urllib3.exceptions import HTTPError as Urllib3Error
+
+    if isinstance(exc, ApiException):
+        return exc.status is None or exc.status == 0 or exc.status >= 500
+    return isinstance(exc, (Urllib3Error, ConfigException, OSError))
+
+
+@contextmanager
+def _llamada_al_cluster() -> Iterator[None]:
+    """Traduce los fallos de conexión/5xx a :class:`ClusterUnavailable`."""
+
+    try:
+        yield
+    except (NamespaceNotFound, ClusterUnavailable):
+        raise
+    except Exception as exc:
+        if _es_indisponibilidad(exc):
+            raise ClusterUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        raise
 
 
 class K8sClient:
@@ -106,38 +177,41 @@ class K8sClient:
         self._core_api().create_namespace(body, _request_timeout=_REQUEST_TIMEOUT_S)
 
     def delete_namespace(self, name: str) -> None:
-        """Idempotente: 404 se ignora."""
+        """Idempotente: 404 se ignora. Clúster inalcanzable → ``ClusterUnavailable``."""
 
         from kubernetes.client.rest import ApiException
 
-        try:
-            self._core_api().delete_namespace(name, _request_timeout=_REQUEST_TIMEOUT_S)
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
+        with _llamada_al_cluster():
+            try:
+                self._core_api().delete_namespace(name, _request_timeout=_REQUEST_TIMEOUT_S)
+            except ApiException as exc:
+                if exc.status != 404:
+                    raise
 
     def namespace_exists(self, name: str) -> bool:
         from kubernetes.client.rest import ApiException
 
-        try:
-            self._core_api().read_namespace(name, _request_timeout=_REQUEST_TIMEOUT_S)
-            return True
-        except ApiException as exc:
-            if exc.status == 404:
-                return False
-            raise
+        with _llamada_al_cluster():
+            try:
+                self._core_api().read_namespace(name, _request_timeout=_REQUEST_TIMEOUT_S)
+                return True
+            except ApiException as exc:
+                if exc.status == 404:
+                    return False
+                raise
 
     def get_pods_status(self, namespace: str) -> list[PodStatus]:
         from kubernetes.client.rest import ApiException
 
-        try:
-            pods = self._core_api().list_namespaced_pod(
-                namespace, _request_timeout=_REQUEST_TIMEOUT_S
-            )
-        except ApiException as exc:
-            if exc.status == 404:
-                raise NamespaceNotFound(namespace) from exc
-            raise
+        with _llamada_al_cluster():
+            try:
+                pods = self._core_api().list_namespaced_pod(
+                    namespace, _request_timeout=_REQUEST_TIMEOUT_S
+                )
+            except ApiException as exc:
+                if exc.status == 404:
+                    raise NamespaceNotFound(namespace) from exc
+                raise
         result: list[PodStatus] = []
         for pod in pods.items:
             labels = pod.metadata.labels or {}
@@ -162,16 +236,7 @@ class K8sClient:
         return result
 
     def get_services(self, namespace: str) -> list[ServiceInfo]:
-        from kubernetes.client.rest import ApiException
-
-        try:
-            services = self._core_api().list_namespaced_service(
-                namespace, _request_timeout=_REQUEST_TIMEOUT_S
-            )
-        except ApiException as exc:
-            if exc.status == 404:
-                raise NamespaceNotFound(namespace) from exc
-            raise
+        services = self._list_services(namespace)
         result: list[ServiceInfo] = []
         for svc in services.items:
             labels = svc.metadata.labels or {}
@@ -191,3 +256,53 @@ class K8sClient:
                 )
             )
         return result
+
+    def _list_services(self, namespace: str) -> Any:
+        from kubernetes.client.rest import ApiException
+
+        with _llamada_al_cluster():
+            try:
+                return self._core_api().list_namespaced_service(
+                    namespace, _request_timeout=_REQUEST_TIMEOUT_S
+                )
+            except ApiException as exc:
+                if exc.status == 404:
+                    raise NamespaceNotFound(namespace) from exc
+                raise
+
+    def get_services_without_external_ip(self, namespace: str) -> list[str]:
+        """Nombres de los Services ``LoadBalancer`` del namespace sin IP externa asignada.
+
+        Diagnóstico del ``state_reason`` cuando helm falla en ``dedicated-ip`` (IP fuera
+        del pool de MetalLB o ya en uso → Service ``<pending>``).
+        """
+
+        result: list[str] = []
+        for svc in self._list_services(namespace).items:
+            if (svc.spec.type or "") != "LoadBalancer":
+                continue
+            lb = getattr(svc.status, "load_balancer", None) if svc.status else None
+            if not (lb and lb.ingress):
+                result.append(svc.metadata.name)
+        return sorted(result)
+
+    def get_cluster_allocatable(self) -> tuple[Decimal, int]:
+        """``(cpu_cores, memory_bytes)`` sumados de ``status.allocatable`` de todos los nodos.
+
+        Fallo de conexión o del API → :class:`ClusterUnavailable` (también ante cualquier
+        error del API: sin allocatable no hay admisión posible).
+        """
+
+        try:
+            with _llamada_al_cluster():
+                nodes = self._core_api().list_node(_request_timeout=_REQUEST_TIMEOUT_S)
+        except ClusterUnavailable:
+            raise
+        except Exception as exc:
+            raise ClusterUnavailable(f"{type(exc).__name__}: {exc}") from exc
+        cpu, mem = Decimal(0), 0
+        for node in nodes.items:
+            alloc = (node.status.allocatable if node.status else None) or {}
+            cpu += Decimal(parse_k8s_quantity(alloc.get("cpu", "0")))
+            mem += int(parse_k8s_quantity(alloc.get("memory", "0")))
+        return cpu, mem

@@ -1,9 +1,8 @@
 """Modelo de datos del motor (SQLAlchemy 2.0 declarativo).
 
-Columnas y constraints EXACTAS de la sección 5 del documento maestro. En Fase 0
-solo existen las cuatro tablas base: ``users``, ``templates``, ``flavors`` y
-``testbeds``. Las tablas de auditoría (``testbed_events``,
-``admission_rejections``) pertenecen a fases posteriores y no se declaran aquí.
+Columnas y constraints EXACTAS de la sección 5 del documento maestro: las cuatro
+tablas base (``users``, ``templates``, ``flavors``, ``testbeds``, desde F0) y las de
+auditoría ``testbed_events`` y ``admission_rejections`` (F5, migración 0002).
 """
 
 from datetime import datetime
@@ -69,6 +68,7 @@ class Flavor(Base):
 
 class Testbed(Base):
     __tablename__ = "testbeds"
+    __test__ = False  # evita que pytest lo tome por una clase de test
     __table_args__ = (
         UniqueConstraint("user_id", "name", name="uq_testbeds_user_name"),
         Index(
@@ -102,3 +102,36 @@ class Testbed(Base):
         DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow
     )
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+
+
+class TestbedEvent(Base):
+    """Traza de auditoría de la FSM: una fila por transición (y por la creación)."""
+
+    __tablename__ = "testbed_events"
+    __test__ = False
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    testbed_id: Mapped[str] = mapped_column(
+        String, ForeignKey("testbeds.id"), nullable=False, index=True
+    )
+    from_state: Mapped[str | None] = mapped_column(String, nullable=True)
+    to_state: Mapped[str] = mapped_column(String, nullable=False)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=datetime.utcnow
+    )
+
+
+class AdmissionRejection(Base):
+    """Auditoría del control de admisión (doc maestro 7.4)."""
+
+    __tablename__ = "admission_rejections"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    user_id: Mapped[int] = mapped_column(Integer, ForeignKey("users.id"), nullable=False)
+    flavor_id: Mapped[str] = mapped_column(String, nullable=False)
+    requested: Mapped[str] = mapped_column(Text, nullable=False)  # JSON {cpu, memory}
+    available: Mapped[str] = mapped_column(Text, nullable=False)  # JSON {cpu, memory}
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=datetime.utcnow
+    )

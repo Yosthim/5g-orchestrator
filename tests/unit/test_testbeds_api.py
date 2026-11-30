@@ -6,11 +6,12 @@ from datetime import datetime
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import Settings
 from app.core.security import create_access_token
-from app.db.models import Testbed, User
+from app.db.models import Testbed, TestbedEvent, User
 from app.schemas.testbed import PodStatus, ServiceInfo, ServicePort
 from tests.conftest import (
     ADMIN_EMAIL,
@@ -640,7 +641,8 @@ def test_ipallocator_exhausted_409_via_api(
 
     assert resp.status_code == 409 and resp.json()["code"] == "IP_POOL_EXHAUSTED"
     assert db_session.query(Testbed).count() == antes
-    assert fake_k8s.call_log == []  # no se creó nada en el clúster
+    # F5: la admisión lee el allocatable; nada más se toca en el clúster.
+    assert fake_k8s.call_log == ["get_cluster_allocatable"]
 
 
 def test_terminated_ip_is_reused_via_api(
@@ -697,3 +699,31 @@ def test_dedicated_allowed_cidr_reaches_np4(
     np4 = next(p for p in pols if p.metadata.name == "allow-external-ran")
     assert resp.status_code == 202
     assert np4.spec.ingress[0]._from[0].ip_block.cidr == "10.99.0.16/28"
+
+
+# ================================================================ F5
+
+
+def test_creation_writes_event(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], db_session: Session,
+) -> None:
+    """A5-5: crear un testbed deja el evento inicial (from nulo → PENDING)."""
+
+    tb_id = recording_client.post(
+        "/testbeds", json=build_payload(), headers=rec_auth_headers
+    ).json()["id"]
+
+    eventos = list(db_session.scalars(select(TestbedEvent).where(TestbedEvent.testbed_id == tb_id)))
+    assert [(e.from_state, e.to_state, e.detail) for e in eventos] == [(None, "PENDING", None)]
+
+
+def test_rejected_post_writes_no_event(
+    recording_client: TestClient, rec_auth_headers: dict[str, str], db_session: Session,
+    seeded: Seeded,
+) -> None:
+    _insertar(db_session, seeded, "ERROR", name="lab-uno")
+
+    resp = recording_client.post("/testbeds", json=build_payload(), headers=rec_auth_headers)
+
+    assert resp.status_code == 409
+    assert db_session.scalars(select(TestbedEvent)).all() == []

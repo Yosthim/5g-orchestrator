@@ -24,7 +24,10 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["integration: requiere clúster real (excluido por defecto)"]
+markers = [
+    "integration: requiere clúster real (excluido por defecto)",
+    "e2e_quota: sesión E2E aparte (flavor tiny + motor con HELM_TIMEOUT=120)",
+]
 addopts = "-m \"not integration\""
 norecursedirs = ["tests/chart"]
 

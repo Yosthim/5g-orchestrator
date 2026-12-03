@@ -30,3 +30,6 @@ docs/
 *.db
 *.kubeconfig
 config-k3s
+
+# Fase 6: métricas y evidencia local de las corridas E2E
+results/

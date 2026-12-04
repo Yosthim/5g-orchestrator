@@ -11,7 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from app.schemas.testbed import TestbedCreate
+from app.schemas.testbed import ConnectionInfo, TestbedCreate
 from scripts import collect_metrics as metrics
 from tests.integration import e2e_lib as lib
 from tests.integration import sonda
@@ -576,3 +576,73 @@ def test_measure_provisioning_reparte_usuarios_y_no_lanza():
 
     assert res[0]["testbed_id"] == "x" and res[0]["active_s"] is not None
     assert res[1]["testbed_id"] is None and "USER_QUOTA_EXCEEDED" in res[1]["error"]
+
+
+# ------------------------------------------------------------------ ejemplos de docs/ueransim
+
+UERANSIM_DIR = Path(__file__).resolve().parents[2] / "docs" / "ueransim"
+REGENERAR_UERANSIM = "uv run python -m tests.unit.test_e2e_helpers"
+# Claves de EJEMPLO, reconocibles a simple vista: ningún testbed las usa.
+EXAMPLE_K = "000102030405060708090A0B0C0D0E0F"
+EXAMPLE_OPC = "F0E0D0C0B0A090807060504030201000"
+EXAMPLE_IMSI = "999700000000001"
+
+_CABECERA = """\
+# EJEMPLO de configuración de {que} para UERANSIM v3.2.6, testbed en modo dedicated-ip.
+# CLAVES E IPs DE EJEMPLO: sustituye los valores por los de tu connection-info.
+# Archivo generado; no lo edites a mano. Regenerar:  {regenerar}
+# (mismo camino que los E2E: e2e_lib.ran_values + tests/chart/gate/gen_ueransim.py)
+{notas}
+"""
+
+_NOTAS = {
+    "gnb": (
+        "# __POD_IP__: IP local del gNB (linkIp, ngapIp, gtpIp). Debe estar dentro del\n"
+        "#             allowed_ran_cidr del testbed y fuera de POD_CIDR.\n"
+        "# amfConfigs: connection-info.amf_ngap (host y port).\n"
+        "# mcc, mnc, tac, slices: connection-info (sd en UERANSIM es un entero)."
+    ),
+    "ue": (
+        "# __GNB_IP__: IP local del gNB.\n"
+        "# supi: imsi-<IMSI de connection-info>. key / op (opType OPC): las K/OPc que enviaste\n"
+        "#       en el POST, o las que devolvió el 202 (una sola vez).\n"
+        "# sessions.apn y slice: dnn y slices de connection-info."
+    ),
+}
+
+
+def _ueransim_examples() -> dict[str, str]:
+    """``{nombre de archivo: contenido}`` de los ejemplos, a partir de un connection-info."""
+
+    ip = "172.30.11.10"  # primera IP del pool de .env.example
+    conn_info = {**_conn_info(ip), "subscribers": [{"imsi": EXAMPLE_IMSI}]}
+    ConnectionInfo(**conn_info)  # el ejemplo cumple el schema real de la API
+    values = lib.ran_values(
+        conn_info,
+        {"network_config": {"ue_subnet": "10.45.0.0/16"}},
+        {EXAMPLE_IMSI: (EXAMPLE_K, EXAMPLE_OPC)},
+    )
+    docs = lib.render_ueransim(values, ns="ran-ejemplo", gnb_ip=lib.GNB_A)
+    salida = {}
+    for tipo, que, configmap in (("gnb", "gNB", "gnb"), ("ue", "UE", "ue1")):
+        cabecera = _CABECERA.format(que=que, regenerar=REGENERAR_UERANSIM, notas=_NOTAS[tipo])
+        salida[f"{tipo}.example.yaml"] = (
+            cabecera + _doc(docs, "ConfigMap", configmap)["data"][f"{tipo}.yaml"]
+        )
+    return salida
+
+
+def test_docs_ueransim_examples_match_generator():
+    for nombre, contenido in _ueransim_examples().items():
+        archivo = UERANSIM_DIR / nombre
+        assert archivo.is_file(), f"falta {archivo}; genéralo con: {REGENERAR_UERANSIM}"
+        assert archivo.read_text(encoding="utf-8") == contenido, (
+            f"{nombre} desactualizado; ejecuta: {REGENERAR_UERANSIM}"
+        )
+
+
+if __name__ == "__main__":
+    UERANSIM_DIR.mkdir(parents=True, exist_ok=True)
+    for _nombre, _contenido in _ueransim_examples().items():
+        (UERANSIM_DIR / _nombre).write_text(_contenido, encoding="utf-8", newline="\n")
+        print(f"escrito {UERANSIM_DIR / _nombre}")

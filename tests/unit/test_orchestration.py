@@ -568,3 +568,21 @@ def test_deploy_semaphore_sized_from_settings() -> None:
         for ok in adquiridos:
             if ok:
                 sem.release()
+
+
+def test_deploy_validation_error_reason_has_no_keys(
+    orchestration: OrchestrationService, db_session: Session, tb: Testbed, call_log: list[str]
+) -> None:
+    """D#9: el mensaje de un ValidationError repite su input; no puede llegar a state_reason."""
+
+    k_mala, opc_mala = K + "Z", OPC + "Z"
+    invalido = Subscriber.model_construct(imsi="999700000000001", k=k_mala, opc=opc_mala)
+
+    orchestration.deploy_testbed("tb-id-1", [invalido])
+
+    fila = _estado(db_session)
+    assert fila.state == "ERROR"
+    assert fila.state_reason == "Configuración de red inválida al construir los values"
+    assert "helm.install" not in call_log
+    eventos = db_session.scalars(select(TestbedEvent)).all()
+    assert all(K not in (e.detail or "") and OPC not in (e.detail or "") for e in eventos)

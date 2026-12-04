@@ -1,0 +1,24 @@
+# EJEMPLO de configuración de gNB para UERANSIM v3.2.6, testbed en modo dedicated-ip.
+# CLAVES E IPs DE EJEMPLO: sustituye los valores por los de tu connection-info.
+# Archivo generado; no lo edites a mano. Regenerar:  uv run python -m tests.unit.test_e2e_helpers
+# (mismo camino que los E2E: e2e_lib.ran_values + tests/chart/gate/gen_ueransim.py)
+# __POD_IP__: IP local del gNB (linkIp, ngapIp, gtpIp). Debe estar dentro del
+#             allowed_ran_cidr del testbed y fuera de POD_CIDR.
+# amfConfigs: connection-info.amf_ngap (host y port).
+# mcc, mnc, tac, slices: connection-info (sd en UERANSIM es un entero).
+mcc: '999'
+mnc: '70'
+nci: '0x000000010'
+idLength: 32
+tac: 1
+linkIp: __POD_IP__
+ngapIp: __POD_IP__
+gtpIp: __POD_IP__
+amfConfigs:
+- address: 172.30.11.10
+  port: 38412
+slices:
+- sst: 1
+  sd: 1
+- sst: 1
+ignoreStreamIds: true

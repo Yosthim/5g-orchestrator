@@ -135,7 +135,7 @@ def create_app(startup: Callable[[], None] | None = None) -> FastAPI:
         logger.info("arranque completado: proceso único verificado y Reconciler ejecutado")
         yield
 
-    app = FastAPI(title="5G Orchestrator", version="0.5.0", lifespan=lifespan)
+    app = FastAPI(title="5G Orchestrator", version="1.0.0", lifespan=lifespan)
     app.add_exception_handler(HTTPException, _error_handler)
     app.add_exception_handler(ApiError, _api_error_handler)
     app.add_exception_handler(RequestValidationError, _validation_handler)

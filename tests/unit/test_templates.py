@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import Settings
 from app.db.models import Template, User
+from app.orchestration.helm_client import HelmError
 from app.services.errors import ApiError
 from app.services.templates import EXAMPLE_VALUES, TemplateService
 from tests.conftest import SEED_EMAIL, FakeHelmClient, Seeded, build_payload, login_headers
@@ -295,6 +296,59 @@ def test_template_integrity_race_keeps_in_place_file(
     assert (exc.value.status_code, exc.value.code) == (409, "TEMPLATE_VERSION_EXISTS")
     assert previo.read_bytes() == CHART
     assert db_session.scalars(select(Template).where(Template.name == "core-lab")).all() == []
+
+
+def test_template_example_values_missing_500(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    charts_dir: Path,
+    fake_helm: FakeHelmClient,
+) -> None:
+    (charts_dir / DEDICATED).unlink()
+
+    resp = _registrar(client, admin_headers)
+
+    assert (resp.status_code, resp.json()["code"]) == (500, "EXAMPLE_VALUES_MISSING")
+    assert fake_helm.charts_seen == [] and _archivos(charts_dir) == set()
+
+
+def test_template_show_chart_fails_400(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    db_session: Session,
+    charts_dir: Path,
+    fake_helm: FakeHelmClient,
+) -> None:
+    def _falla(chart_path: str) -> dict[str, str | None]:
+        fake_helm.charts_seen.append(chart_path)
+        raise HelmError("helm show chart falló", returncode=1, stderr="Chart.yaml ilegible")
+
+    fake_helm.show_chart = _falla  # type: ignore[method-assign]
+
+    resp = _registrar(client, admin_headers)
+
+    assert (resp.status_code, resp.json()["code"]) == (400, "CHART_LINT_FAILED")
+    assert "metadatos" in resp.json()["detail"]
+    _sin_residuos(db_session, charts_dir, fake_helm)
+
+
+@pytest.mark.parametrize("version", [None, "../1.0.0", "1.0/0"])
+def test_template_invalid_version_400(
+    client: TestClient,
+    admin_headers: dict[str, str],
+    db_session: Session,
+    charts_dir: Path,
+    fake_helm: FakeHelmClient,
+    version: str | None,
+) -> None:
+    """La versión forma parte del nombre del archivo: no puede escapar de CHARTS_DIR."""
+
+    fake_helm.show_chart_result = {"name": "core-lab", "version": version, "contract": "1.1"}
+
+    resp = _registrar(client, admin_headers)
+
+    assert (resp.status_code, resp.json()["code"]) == (400, "CHART_LINT_FAILED")
+    _sin_residuos(db_session, charts_dir, fake_helm)
 
 
 # ------------------------------------------------------------- A2-5 solo admin

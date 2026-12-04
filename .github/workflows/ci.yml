@@ -22,5 +22,7 @@ jobs:
       - name: Lint
         run: uv run ruff check app tests
 
-      - name: Tests
-        run: uv run pytest
+      - name: Tests con cobertura
+        # Unitarios (los de integración, que requieren clúster o helm, quedan excluidos
+        # por marker). El umbral de cobertura es `fail_under` en pyproject.toml.
+        run: uv run pytest --cov=app

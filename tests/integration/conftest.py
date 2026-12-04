@@ -22,10 +22,7 @@ from tests.integration.e2e_lib import (  # noqa: F401  (nombres de la spec §4)
     wait_for_state,
 )
 
-TINY_SQL = (
-    "INSERT INTO flavors (id, cpu, memory, max_pods, is_active) "
-    "VALUES ('tiny', '1', '2Gi', 15, 1);"
-)
+TINY_HINT = "uv run python -m scripts.seed --with-test-flavors"
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -101,7 +98,7 @@ def quota_env(api: httpx.Client, e2e_env: lib.E2EConfig, k8s: K8sHandles, motor_
     flavors = {f["id"]: f for f in lib.api_json(api, auth, "GET", "/flavors", 200)}
     tiny = flavors.get("tiny")
     if tiny is None or (tiny["cpu"], tiny["memory"], tiny["max_pods"]) != ("1", "2Gi", 15):
-        problemas.append(f"falta el flavor 'tiny' (1 / 2Gi / 15). En la DB del motor: {TINY_SQL}")
+        problemas.append(f"falta el flavor 'tiny' (1 / 2Gi / 15). Créalo con: {TINY_HINT}")
     if motor_settings.HELM_TIMEOUT != 120:
         problemas.append("pon HELM_TIMEOUT=120 en .env y reinicia el motor")
     if not problemas:

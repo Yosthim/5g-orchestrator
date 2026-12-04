@@ -90,3 +90,9 @@ def test_password_hash_roundtrip(settings: Settings) -> None:
     assert verify_password("secreta-123", hashed)
     assert not verify_password("otra", hashed)
     assert create_access_token(7, "admin", settings)
+
+
+def test_verify_password_corrupt_hash_false() -> None:
+    """Un hash ilegible en la DB es una clave que no verifica, nunca un 500."""
+
+    assert not verify_password("secreta-123", "esto-no-es-un-hash-argon2")

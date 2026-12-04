@@ -1,0 +1,50 @@
+# EJEMPLO de configuración de UE para UERANSIM v3.2.6, testbed en modo dedicated-ip.
+# CLAVES E IPs DE EJEMPLO: sustituye los valores por los de tu connection-info.
+# Archivo generado; no lo edites a mano. Regenerar:  uv run python -m tests.unit.test_e2e_helpers
+# (mismo camino que los E2E: e2e_lib.ran_values + tests/chart/gate/gen_ueransim.py)
+# __GNB_IP__: IP local del gNB.
+# supi: imsi-<IMSI de connection-info>. key / op (opType OPC): las K/OPc que enviaste
+#       en el POST, o las que devolvió el 202 (una sola vez).
+# sessions.apn y slice: dnn y slices de connection-info.
+supi: imsi-999700000000001
+mcc: '999'
+mnc: '70'
+key: 000102030405060708090A0B0C0D0E0F
+op: F0E0D0C0B0A090807060504030201000
+opType: OPC
+amf: '8000'
+imei: '356938035643803'
+imeiSv: '4370816125816151'
+gnbSearchList:
+- __GNB_IP__
+uacAic:
+  mps: false
+  mcs: false
+uacAcc:
+  normalClass: 0
+  class11: false
+  class12: false
+  class13: false
+  class14: false
+  class15: false
+sessions:
+- type: IPv4
+  apn: internet
+  slice: &id001
+    sst: 1
+    sd: 1
+configured-nssai:
+- *id001
+default-nssai:
+- *id001
+integrity:
+  IA1: true
+  IA2: true
+  IA3: true
+ciphering:
+  EA1: true
+  EA2: true
+  EA3: true
+integrityMaxRate:
+  uplink: full
+  downlink: full

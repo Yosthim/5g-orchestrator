@@ -10,26 +10,46 @@ __pycache__/
 *.pyc
 
 # Base de datos local y cachés de herramientas
-orchestrator.db
-orchestrator.db-shm
-orchestrator.db-wal
-orchestrator-slice.db
-orchestrator-slice.db-shm
-orchestrator-slice.db-wal
+*.db
+*.db-shm
+*.db-wal
 .pytest_cache/
 .ruff_cache/
 
 # Documentación/specs operativas de Claude Code
 CLAUDE.md
 .claude/
-docs/
+
+# docs/: se versiona solo lo listado (spec-fase-7 §4, Q-1). Se ignora el CONTENIDO
+# (docs/*), no el directorio: git no re-incluye nada dentro de un directorio ignorado.
+docs/*
+!docs/design/
+docs/design/*
+!docs/design/arquitectura_motor_orquestacion.md
+!docs/design/plan_de_pruebas.md
+!docs/ueransim/
+!docs/openapi.json
+!docs/template-contract.md
+!docs/validacion-mvp.md
+!docs/spike-netpol.md
+!docs/validacion-e2e.md
+!docs/instalacion.md
+!docs/uso-api.md
+!docs/guia-admin.md
+!docs/troubleshooting.md
+!docs/matriz-trazabilidad-tests.md
 
 # Configuraciones del IDE
 .idea/
 # Fase 1
-*.db
 *.kubeconfig
 config-k3s
 
 # Fase 6: métricas y evidencia local de las corridas E2E
 results/
+
+# Cobertura
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml

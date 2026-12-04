@@ -1,6 +1,6 @@
 [project]
 name = "5g-orchestrator"
-version = "0.1.0"
+version = "1.0.0"
 requires-python = ">=3.11"
 dependencies = [
     "alembic>=1.19.2",
@@ -12,6 +12,7 @@ dependencies = [
     "pydantic-settings>=2.15.0",
     "pyjwt>=2.15.1",
     "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
     "python-multipart>=0.0.32",
     "pyyaml>=6.0.3",
     "ruff>=0.16.6",
@@ -30,6 +31,20 @@ markers = [
 ]
 addopts = "-m \"not integration\""
 norecursedirs = ["tests/chart"]
+
+# Cobertura (A7-1): se mide TODO app/, líneas y ramas. Sin `omit`: ningún módulo es
+# imposible de ejercitar sin clúster (k8s_client y helm_client se prueban con mocks), así
+# que excluir alguno solo inflaría la cifra. El umbral vive únicamente aquí; CI pasa
+# `--cov=app` y pytest-cov aplica este `fail_under`.
+[tool.coverage.run]
+source = ["app"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+# Imports solo para el verificador de tipos: no se ejecutan nunca.
+exclude_also = ["if TYPE_CHECKING:"]
 
 [tool.ruff]
 line-length = 100

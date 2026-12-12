@@ -1,0 +1,6 @@
+5g-orchestrator
+Copyright 2026 Yosthim Francisco Enciso Aparco
+
+The chart in charts/src/open5gs-core-full is derived from Gradiant/5g-charts
+(https://github.com/Gradiant/5g-charts, commit 3f998fb), licensed under
+Apache-2.0, with modifications described in docs/template-contract.md.
